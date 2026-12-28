@@ -14,7 +14,7 @@ import zipfile
 
 from PIL import Image
 
-from focus_mode import _extract_exe_pil
+from icons import ICON_SIZE, extract_app_icon, fit_icon
 from report_exporter import export_usage_report_excel
 
 DB_IN_ZIP = "usage_log.db"
@@ -117,11 +117,11 @@ def create_backup_zip(db, zip_path: str, base_dir: str, focus_config_path: str) 
                 added: set[str] = set()
                 # Lưu icon của ứng dụng để máy mới chưa cài ứng dụng đó vẫn hiện đúng hình
                 for exe_name, exe_path in app_paths:
-                    img = _extract_exe_pil(exe_path, size=(36, 36))
+                    img = extract_app_icon(exe_path)
                     member = f"app_icons/{app_icon_filename(exe_name)}"
                     if img is not None and member not in added:
                         buf = BytesIO()
-                        img.save(buf, format="PNG")
+                        fit_icon(img, ICON_SIZE).save(buf, format="PNG")
                         z.writestr(member, buf.getvalue())
                         added.add(member)
                 for folder in ("favicons", "app_icons"):
@@ -174,6 +174,10 @@ def _merge_database(db, src_path: str) -> dict:
             src.execute("SELECT exe_name, exe_path FROM app_paths").fetchall()
             if "app_paths" in tables else []
         )
+        hosts = (
+            src.execute("SELECT site, host FROM site_hosts").fetchall()
+            if "site_hosts" in tables else []
+        )
 
     src_totals: dict[str, int] = {}
     for row in data["daily_usage"]:
@@ -198,7 +202,9 @@ def _merge_database(db, src_path: str) -> dict:
             )
             # Đường dẫn .exe đang có trên máy này luôn được ưu tiên
             db.conn.executemany("INSERT OR IGNORE INTO app_paths (exe_name, exe_path) VALUES (?, ?)", paths)
+            db.conn.executemany("INSERT OR IGNORE INTO site_hosts (site, host) VALUES (?, ?)", hosts)
             db.conn.commit()
+            db.load_site_hosts()
         except Exception:
             db.conn.rollback()
             raise

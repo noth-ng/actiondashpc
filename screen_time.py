@@ -50,7 +50,9 @@ UIA_ClassNamePropertyId = 30012
 UIA_ValueValuePropertyId = 30045
 UIA_LegacyIAccessibleValuePropertyId = 30093
 UIA_EditControlTypeId = 50004
+TreeScope_Children = 2
 TreeScope_Descendants = 4
+UIA_IsEnabledPropertyId = 30010
 
 
 class IUIAutomationCondition(IUnknown):
@@ -240,6 +242,42 @@ def _read_element_url(el) -> str | None:
     return None
 
 
+# Trình duyệt tự gắn dấu này vào CUỐI tên khung cửa sổ, sau tên trình duyệt, nên tiêu đề trang web không giả được
+PRIVATE_WINDOW_RE = re.compile(r"[(\[](?:incognito|inprivate|private|ẩn danh|riêng tư)[^()\[\]]*[)\]]\s*$", re.IGNORECASE)
+PRIVATE_TITLE_RE = re.compile(
+    r"\[InPrivate\]\s*[-–—]\s*Microsoft.{0,2}Edge\s*$"
+    r"|(?:Firefox Private Browsing|Private Browsing|Duyệt web riêng tư)\)?\s*$",
+    re.IGNORECASE,
+)
+PRIVATE_SITE_SUFFIX = " (Ẩn danh)"
+
+
+def strip_private_suffix(site_name: str) -> str:
+    return site_name.strip().removesuffix(PRIVATE_SITE_SUFFIX)
+
+
+def is_private_window(hwnd: int, raw_title: str) -> bool:
+    """Cửa sổ đang ở chế độ ẩn danh / InPrivate / riêng tư?"""
+    if PRIVATE_TITLE_RE.search(raw_title):
+        return True
+    uia = _get_uia_client()
+    if uia is None:
+        return False
+    try:
+        enabled = VARIANT()
+        enabled.value = True
+        cond = uia.CreatePropertyCondition(UIA_IsEnabledPropertyId, enabled)
+        children = uia.ElementFromHandle(hwnd).FindAll(TreeScope_Children, cond)
+        for idx in range(min(children.get_Length(), 8)):
+            raw = children.GetElement(idx).GetCurrentPropertyValue(UIA_NamePropertyId)
+            name = raw.value if hasattr(raw, "value") else raw
+            if isinstance(name, str) and PRIVATE_WINDOW_RE.search(name):
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def get_browser_url(hwnd: int) -> str | None:
     """Đọc địa chỉ URL trực tiếp từ thanh địa chỉ của trình duyệt đang mở."""
     uia = _get_uia_client()
@@ -261,7 +299,7 @@ def get_browser_url(hwnd: int) -> str | None:
         edits = root_el.FindAll(TreeScope_Descendants, _tls.edit_cond)
         if not edits:
             return None
-        count = edits.Length
+        count = edits.get_Length()
         for idx in range(min(count, 8)):
             el = edits.GetElement(idx)
             url = _read_element_url(el)
@@ -529,6 +567,7 @@ def canonicalize_website(raw_title: str, url: str | None = None) -> tuple[str, s
     if not raw_title:
         return "Tab mới", "Trình duyệt"
 
+    raw_title = strip_private_suffix(raw_title)
     title = UNREAD_BADGE_RE.sub("", raw_title.strip())
     stripped = BROWSER_SUFFIX_RE.sub("", title).strip()
     if not stripped or stripped.lower() in {
@@ -539,6 +578,9 @@ def canonicalize_website(raw_title: str, url: str | None = None) -> tuple[str, s
         "mozilla firefox",
         "new tab",
         "tab mới",
+        "new incognito tab",
+        "tab ẩn danh mới",
+        "new inprivate tab",
         "about:blank",
     }:
         return "Tab mới", "Trình duyệt"
@@ -855,6 +897,8 @@ class ScreenTimeTracker:
             sub_title, sub_category = parse_window_detail(
                 exe_name, app_name, raw_title, browser_url=browser_url
             )
+            if sub_title and exe_low in BROWSER_EXES and is_private_window(hwnd, raw_title):
+                sub_title += PRIVATE_SITE_SUFFIX
             return exe_name, app_name, category, exe_path, sub_title, sub_category, raw_title, browser_url, hwnd
         except Exception:
             return None
@@ -951,10 +995,19 @@ class ScreenTimeTracker:
                             is_web=exe_name.lower() in BROWSER_EXES,
                         )
 
+                    # Nhớ tên miền để tải được biểu tượng, vì lịch sử chỉ lưu tên rút gọn của trang
+                    # (trang mở trong cửa sổ ẩn danh thì không nhớ)
+                    is_private = bool(sub_title) and sub_title.endswith(PRIVATE_SITE_SUFFIX)
+                    site_host = (
+                        _extract_host_from_url(browser_url) if browser_url and sub_title and not is_private else None
+                    )
+                    if site_host and site_host != "__internal__":
+                        self.db.save_site_host(canonicalize_website(sub_title)[0], site_host)
+
                     blocked_by_focus = self._check_and_enforce_focus_mode(
                         exe_name=exe_name,
                         app_name=app_name,
-                        sub_title=sub_title,
+                        sub_title=strip_private_suffix(sub_title) if sub_title else sub_title,
                         raw_title=raw_title,
                         browser_url=browser_url,
                         hwnd=hwnd,

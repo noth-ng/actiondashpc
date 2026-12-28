@@ -31,6 +31,7 @@ class UsageDatabase:
         self._init_tables()
         self._ensure_schema_columns()
         self._migrate_legacy_if_needed()
+        self.load_site_hosts()
 
         threading.Thread(target=self.backup_database, daemon=True).start()
 
@@ -121,9 +122,34 @@ class UsageDatabase:
                     exe_name TEXT PRIMARY KEY,
                     exe_path TEXT NOT NULL DEFAULT ''
                 );
+
+                CREATE TABLE IF NOT EXISTS site_hosts (
+                    site TEXT PRIMARY KEY,
+                    host TEXT NOT NULL
+                );
                 """
             )
             self.conn.commit()
+
+    def load_site_hosts(self):
+        """Tên trang (chữ thường) -> tên miền, giữ sẵn trong RAM để không ghi đĩa lặp lại mỗi giây."""
+        self.site_hosts = dict(self.conn.execute("SELECT site, host FROM site_hosts").fetchall())
+
+    def save_site_host(self, site: str, host: str):
+        site = site.strip().lower()
+        known = self.site_hosts.get(site)
+        # Giữ tên miền gốc nếu đã biết, không đổi qua lại giữa các tên miền con
+        if not site or known == host or (known and host.endswith("." + known)):
+            return
+        with self._lock:
+            self.conn.execute("INSERT OR REPLACE INTO site_hosts (site, host) VALUES (?, ?)", (site, host))
+            self.conn.commit()
+        self.site_hosts[site] = host
+
+    def get_app_path(self, exe_name: str) -> str | None:
+        with self._lock:
+            row = self.conn.execute("SELECT exe_path FROM app_paths WHERE exe_name = ?", (exe_name,)).fetchone()
+        return row[0] if row else None
 
     def _get_columns(self, table_name: str) -> set[str]:
         return {

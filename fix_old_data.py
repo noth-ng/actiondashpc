@@ -3,7 +3,7 @@ import os
 import sqlite3
 import sys
 
-from screen_time import BROWSER_EXES, canonicalize_website
+from screen_time import BROWSER_EXES, PRIVATE_SITE_SUFFIX, canonicalize_website
 
 # Thêm từ khóa của các tiêu đề cũ không chứa tên trang web vào đây (chữ thường):
 CUSTOM_OLD_TITLE_MAP = {
@@ -18,6 +18,8 @@ EXACT_OLD_TITLE_MAP = {
 
 
 def map_old_title(raw_title: str) -> tuple[str, str]:
+    if (raw_title or "").endswith(PRIVATE_SITE_SUFFIX):
+        return raw_title, "Trang web"  # Tên do phiên bản mới ghi, đã chuẩn hóa sẵn
     low = (raw_title or "").strip().lower()
     if low in EXACT_OLD_TITLE_MAP:
         return EXACT_OLD_TITLE_MAP[low]

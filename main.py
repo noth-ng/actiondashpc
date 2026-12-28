@@ -13,6 +13,7 @@ from report_exporter import prompt_export_excel
 from backup_transfer import BackupError, app_icon_filename, create_backup_zip, restore_backup_zip
 from focus_mode import FocusModeManager, FocusModeWindow
 import dialogs
+from icons import ICON_SIZE, download_site_icon, extract_app_icon, fit_icon, generic_app_icon, private_browsing_icon
 from rounded import RoundButton, canvas_round_rect, refresh_rounded, round_corners
 from brand_colors import get_brand_border_color, get_brand_color
 from concurrent.futures import ThreadPoolExecutor
@@ -20,7 +21,6 @@ import ctypes
 from datetime import datetime, timedelta
 import functools
 import gc
-from io import BytesIO
 import math
 import os
 import re
@@ -30,8 +30,6 @@ import time
 import tkinter as tk
 from tkinter import ttk, filedialog
 import traceback
-import urllib.parse
-import urllib.request
 import winreg
 
 if sys.stdout is None:
@@ -60,16 +58,12 @@ from matplotlib.patches import FancyBboxPatch
 import numpy as np
 
 rcParams["font.family"] = ["Segoe UI", "DejaVu Sans"]  # Cùng phông chữ với phần còn lại của app
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image, ImageDraw, ImageFont, ImageTk
+from PIL.PngImagePlugin import PngInfo
 import psutil
 import pystray
-import win32gui
-try:
-    import win32ui
-except ImportError:
-    win32ui = None
 
-from screen_time import ScreenTimeTracker, canonicalize_website
+from screen_time import PRIVATE_SITE_SUFFIX, ScreenTimeTracker, canonicalize_website, strip_private_suffix
 from usage_log import UsageDatabase, _get_base_dir
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -444,58 +438,23 @@ def load_app_icon() -> Image.Image:
     return create_fallback_tray_image()
 
 
+@functools.lru_cache(maxsize=1)
+def _fallback_letter_font():
+    try:
+        return ImageFont.truetype("segoeuib.ttf", 68)
+    except OSError:
+        return ImageFont.load_default(68)
+
+
 def create_fallback_pil_icon(label_name: str, size=(32, 32), custom_color: str | None = None) -> Image.Image:
     color = custom_color or get_brand_color(label_name)
-    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    img = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    draw.rounded_rectangle((4, 4, 60, 60), radius=18, fill=color)
+    draw.rounded_rectangle((8, 8, 120, 120), radius=36, fill=color)
     letter = label_name[0].upper() if label_name else "?"
     text_col = "#0F172A" if color.upper() in LIGHT_BRAND_HEXES else "#FFFFFF"
-    draw.text((24, 20), letter, fill=text_col)
+    draw.text((64, 64), letter, fill=text_col, font=_fallback_letter_font(), anchor="mm")
     return img.resize(size, Image.Resampling.LANCZOS)
-
-
-def extract_exe_pil_icon(exe_path: str, size=(32, 32)) -> Image.Image | None:
-    if not exe_path or not os.path.exists(exe_path):
-        return None
-    large, small = [], []
-    try:
-        large, small = win32gui.ExtractIconEx(exe_path, 0)
-        hicon = large[0] if large else (small[0] if small else None)
-        if not hicon:
-            return None
-
-        info = win32gui.GetIconInfo(hicon)
-        hbm_color = info[4]
-        hbm_mask = info[3]
-        try:
-            if hbm_color:
-                bmp = win32ui.CreateBitmapFromHandle(hbm_color)
-                bmp_info = bmp.GetInfo()
-                w, h = bmp_info["bmWidth"], bmp_info["bmHeight"]
-                bits = bmp.GetBitmapBits(True)
-                img = Image.frombuffer("RGBA", (w, h), bits, "raw", "BGRA", 0, 1)
-                if img.getextrema()[3] == (0, 0) and hbm_mask:
-                    mask_bmp = win32ui.CreateBitmapFromHandle(hbm_mask)
-                    mask_bits = mask_bmp.GetBitmapBits(True)
-                    mask_img = Image.frombuffer("1", (w, h), mask_bits, "raw", "1", 0, 1).convert("L")
-                    mask_img = mask_img.point(lambda p: 255 if p == 0 else 0)
-                    img.putalpha(mask_img)
-                return img.resize(size, Image.Resampling.LANCZOS)
-        finally:
-            if hbm_color:
-                win32gui.DeleteObject(hbm_color)
-            if hbm_mask:
-                win32gui.DeleteObject(hbm_mask)
-    except Exception:
-        return None
-    finally:
-        for h in large + small:
-            try:
-                win32gui.DestroyIcon(h)
-            except Exception:
-                pass
-    return None
 
 
 class FaviconManager:
@@ -508,7 +467,8 @@ class FaviconManager:
         self._lock = threading.Lock()
         self._pil_cache: dict[str, Image.Image] = {}
         self._in_flight: set[str] = set()
-        self._failed_session: set[str] = set()
+        self._retry_after: dict[str, float] = {}  # Tải hỏng (vd. mất mạng) thì 10 phút sau thử lại
+        self._old_low_res: set[str] = set()       # Icon 48px của phiên bản cũ, cần tải lại bản nét hơn
         self._executor = ThreadPoolExecutor(max_workers=4)
 
     def _disk_path(self, domain: str) -> str:
@@ -524,64 +484,61 @@ class FaviconManager:
         disk_file = self._disk_path(dom)
         if os.path.exists(disk_file):
             try:
-                img = Image.open(disk_file).convert("RGBA")
+                with Image.open(disk_file) as saved:
+                    is_old = saved.info.get("ActionDash") != "2"
+                    img = saved.convert("RGBA")
                 with self._lock:
+                    if is_old:
+                        self._old_low_res.add(dom)
                     self._pil_cache[dom] = img
                 return img
             except Exception:
                 pass
         return None
 
-    def request_favicon(self, domain: str | None):
+    def request_favicon(self, domain: str | None, ask_site: bool = False):
         if not domain:
             return
         dom = domain.lower().strip()
         with self._lock:
-            if dom in self._pil_cache or dom in self._in_flight or dom in self._failed_session:
+            if dom in self._in_flight or time.monotonic() < self._retry_after.get(dom, 0.0):
                 return
-            if os.path.exists(self._disk_path(dom)):
+            if dom not in self._old_low_res and (dom in self._pil_cache or os.path.exists(self._disk_path(dom))):
                 return
             self._in_flight.add(dom)
 
-        self._executor.submit(self._download_worker, dom)
+        self._executor.submit(self._download_worker, dom, ask_site)
 
-    def _download_worker(self, domain: str):
-        encoded = urllib.parse.quote(domain)
-        urls = [
-            f"https://www.google.com/s2/favicons?domain={encoded}&sz=64",
-            f"https://icons.duckduckgo.com/ip3/{encoded}.ico",
-        ]
-        loaded_img = None
-        for url in urls:
-            try:
-                req = urllib.request.Request(
-                    url,
-                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
-                )
-                with urllib.request.urlopen(req, timeout=4.0) as resp:
-                    raw = resp.read()
-                img = Image.open(BytesIO(raw)).convert("RGBA")
-                if img.width >= 16 and img.height >= 16:
-                    img = img.resize((48, 48), Image.Resampling.LANCZOS)
-                    loaded_img = img
-                    break
-            except Exception:
-                continue
+    def _download_worker(self, domain: str, ask_site: bool):
+        loaded_img = download_site_icon(domain, ask_site)
+        if loaded_img is not None:
+            # Không phóng to ảnh nhỏ ở đây: phóng rồi thu lại chỉ làm mờ thêm
+            loaded_img = fit_icon(loaded_img, min(ICON_SIZE, max(loaded_img.size)))
 
         with self._lock:
             self._in_flight.discard(domain)
             if loaded_img is not None:
                 self._pil_cache[domain] = loaded_img
+                self._old_low_res.discard(domain)
             else:
-                self._failed_session.add(domain)
+                self._retry_after[domain] = time.monotonic() + 600
 
         if loaded_img is not None:
             try:
-                loaded_img.save(self._disk_path(domain), format="PNG")
+                meta = PngInfo()
+                meta.add_text("ActionDash", "2")
+                loaded_img.save(self._disk_path(domain), format="PNG", pnginfo=meta)
             except Exception:
                 pass
             if self.on_ready_callback:
                 self.on_ready_callback(domain)
+
+
+def site_display_name(raw_sub_title: str) -> tuple[str, str]:
+    """Tên và loại của trang; trang mở ẩn danh được tách thành mục riêng, vd. "YouTube (Ẩn danh)"."""
+    name, category = canonicalize_website(raw_sub_title)
+    name = sanitize_tk_text(name).strip()
+    return (name + PRIVATE_SITE_SUFFIX if raw_sub_title.endswith(PRIVATE_SITE_SUFFIX) else name), category
 
 
 def build_unified_items(
@@ -603,8 +560,8 @@ def build_unified_items(
             non_web_agg: dict[str, list] = {}
 
             for raw_sub_title, raw_sub_cat, sub_sec in sub_items:
-                brand_name, brand_cat = canonicalize_website(raw_sub_title)
-                clean_brand = sanitize_tk_text(brand_name).strip()
+                clean_brand, brand_cat = site_display_name(raw_sub_title)
+                is_private = clean_brand.endswith(PRIVATE_SITE_SUFFIX)
 
                 if is_real_website_title(clean_brand):
                     promoted_sec_total += sub_sec
@@ -618,7 +575,7 @@ def build_unified_items(
                             "limit_min": limits_map.get(norm_key),
                             "exe_path": None,
                             "is_web": True,
-                            "domain": resolve_site_domain(clean_brand),
+                            "domain": None if is_private else resolve_site_domain(clean_brand),
                             "browsers": [],
                             "parent_exe": exe_key,
                         }
@@ -719,8 +676,7 @@ def get_item_hourly_map(db, date_str: str, item_key: str) -> dict[int, int]:
         return db.get_hourly_distribution(date_str, item_key)
     result = {h: 0 for h in range(24)}
     for hour, raw_title, sec in db.get_web_hourly_rows(date_str):
-        brand_name, _ = canonicalize_website(raw_title)
-        if f"web::{sanitize_tk_text(brand_name).strip().lower()}" == item_key and 0 <= hour <= 23:
+        if f"web::{site_display_name(raw_title)[0].lower()}" == item_key and 0 <= hour <= 23:
             result[hour] += sec
     return result
 
@@ -743,7 +699,7 @@ class ActionDashApp:
         self._layout_mode = None  # "wide" | "medium" | "compact"
         self._resize_after_id = None
         self._week_chart_state = None   # Nội dung biểu đồ tuần đang hiện, để không vẽ lại khi không đổi
-        self._mid_bars_shown = None     # (ứng dụng, tuần) đã chạy xong hiệu ứng ở biểu đồ giữa
+        self._part_runs = {}            # Từng phần: (nội dung đang hiện, lượt hiệu ứng đã vẽ nó)
         self._laid_out_size = None      # Kích thước cửa sổ đã sắp xếp nội dung gần nhất
         self._redraw_paused = False     # Đang tạm ngừng cập nhật màn hình để sắp xếp lại
         self._header_layout = (None, False)  # (nút nằm dòng riêng, cửa sổ hẹp)
@@ -752,10 +708,10 @@ class ActionDashApp:
         self.sub_icon_cache: dict[str, ImageTk.PhotoImage] = {}
         self.donut_icon_cache: dict[str, np.ndarray] = {}
         self.fallback_used: set[str] = set()
-        self.favicon_applied: set[str] = set()
+        self.favicon_applied: dict[str, Image.Image] = {}  # Mục -> ảnh đang dùng, để thay khi có bản nét hơn
         self._favicon_refresh_scheduled = False
         self._exe_lookup_attempted: set[str] = set()
-        self._icon_extract_failed: set[tuple[str, str]] = set()
+        self._app_pil_cache: dict[tuple[str, str], Image.Image | None] = {}
         self._proc_exe_map: dict[str, str] | None = None
         self._proc_exe_map_ts = 0.0
         self._day_items_cache: dict[str, tuple[list[dict], dict]] = {}
@@ -880,18 +836,20 @@ class ActionDashApp:
     def _ensure_sub_favicon(self, sub_title: str):
         safe_sub = sanitize_tk_text(sub_title).strip()
         cache_key = f"sub::{safe_sub.lower()}"
-        domain = resolve_site_domain(safe_sub)
+        if safe_sub.endswith(PRIVATE_SITE_SUFFIX):
+            if cache_key not in self.sub_icon_cache:
+                self.sub_icon_cache[cache_key] = ImageTk.PhotoImage(fit_icon(private_browsing_icon(), 20))
+            return
+        domain = self._site_domain(safe_sub)
 
         if domain:
             pil_fav = self.favicon_mgr.get_cached_pil(domain)
-            if pil_fav is not None:
-                if cache_key not in self.favicon_applied:
-                    self.sub_icon_cache[cache_key] = ImageTk.PhotoImage(
-                        pil_fav.resize((20, 20), Image.Resampling.LANCZOS)
-                    )
-                    self.favicon_applied.add(cache_key)
-                return
             self.favicon_mgr.request_favicon(domain)
+            if pil_fav is not None:
+                if self.favicon_applied.get(cache_key) is not pil_fav:
+                    self.sub_icon_cache[cache_key] = ImageTk.PhotoImage(fit_icon(pil_fav, 20))
+                    self.favicon_applied[cache_key] = pil_fav
+                return
 
         if cache_key not in self.sub_icon_cache:
             fb = create_fallback_pil_icon(safe_sub, size=(20, 20), custom_color=get_site_badge_color(safe_sub))
@@ -901,30 +859,31 @@ class ActionDashApp:
         key = item["key"]
         label_name = item["name"]
 
+        if item.get("is_web") and label_name.endswith(PRIVATE_SITE_SUFFIX):
+            # Không tải icon trang: việc đó sẽ gửi tên miền đang xem ẩn danh ra ngoài
+            if key not in self.list_icon_cache:
+                self._set_item_icon(key, private_browsing_icon())
+            return
+
         if item.get("is_web"):
-            domain = item.get("domain")
+            domain = item.get("domain") or self._site_domain(label_name)
             if domain:
                 pil_fav = self.favicon_mgr.get_cached_pil(domain)
+                # Chỉ hỏi thẳng những trang thực sự dùng, không gọi tới các trang quảng cáo tự bật
+                self.favicon_mgr.request_favicon(domain, ask_site=item["seconds"] >= 60)
                 if pil_fav is not None:
-                    if key not in self.favicon_applied:
-                        self.list_icon_cache[key] = ImageTk.PhotoImage(
-                            pil_fav.resize((28, 28), Image.Resampling.LANCZOS)
-                        )
-                        self.donut_icon_cache[key] = np.asarray(
-                            pil_fav.resize((36, 36), Image.Resampling.LANCZOS)
-                        )
-                        self.favicon_applied.add(key)
-                        self.fallback_used.discard(key)
+                    if self.favicon_applied.get(key) is not pil_fav:
+                        self._set_item_icon(key, pil_fav)
+                        self.favicon_applied[key] = pil_fav
                     return
-                self.favicon_mgr.request_favicon(domain)
 
             if key not in self.list_icon_cache:
-                fb = create_fallback_pil_icon(
-                    label_name, size=(32, 32), custom_color=get_site_badge_color(label_name)
+                # Chưa biết địa chỉ trang hoặc chưa tải được: tạm dùng icon của trình duyệt đã mở nó
+                parent = item.get("parent_exe") or ""
+                pil_img = self._load_app_pil(parent, self.db.get_app_path(parent)) or create_fallback_pil_icon(
+                    label_name, size=(128, 128), custom_color=get_site_badge_color(label_name)
                 )
-                self.list_icon_cache[key] = ImageTk.PhotoImage(fb.resize((28, 28), Image.Resampling.LANCZOS))
-                self.donut_icon_cache[key] = np.asarray(fb.resize((36, 36), Image.Resampling.LANCZOS))
-                self.fallback_used.add(key)
+                self._set_item_icon(key, pil_img, is_fallback=True)
             return
 
         if key in self.list_icon_cache and key not in self.fallback_used:
@@ -938,31 +897,54 @@ class ActionDashApp:
                 exe_path = found_path
                 self.db.save_app_path(key, exe_path)
 
-        fail_key = (key, exe_path or "")
-        pil_img = None
-        if exe_path and fail_key not in self._icon_extract_failed:
-            pil_img = extract_exe_pil_icon(exe_path, size=(36, 36))
-            if pil_img is None:
-                # Ghi nhớ để không gọi lại ExtractIconEx mỗi 5 giây cho tệp không có icon
-                self._icon_extract_failed.add(fail_key)
-        if pil_img is None:
-            # Ứng dụng không có trên máy này: dùng icon mang theo từ bản sao lưu (nếu có)
-            try:
-                with Image.open(os.path.join(APP_DIR, "app_icons", app_icon_filename(key))) as saved:
-                    pil_img = saved.convert("RGBA")
-            except OSError:
-                pass
-        if pil_img:
-            self.list_icon_cache[key] = ImageTk.PhotoImage(pil_img.resize((28, 28), Image.Resampling.LANCZOS))
-            self.donut_icon_cache[key] = np.asarray(pil_img.resize((36, 36), Image.Resampling.LANCZOS))
-            self.fallback_used.discard(key)
-            return
+        pil_img = self._load_app_pil(key, exe_path)
+        if pil_img is not None:
+            self._set_item_icon(key, pil_img)
+        elif key not in self.list_icon_cache:
+            pil_img = generic_app_icon() or create_fallback_pil_icon(
+                label_name, size=(128, 128), custom_color=get_brand_color(label_name)
+            )
+            self._set_item_icon(key, pil_img, is_fallback=True)
 
-        if key not in self.list_icon_cache:
-            fb = create_fallback_pil_icon(label_name, size=(36, 36), custom_color=get_brand_color(label_name))
-            self.list_icon_cache[key] = ImageTk.PhotoImage(fb.resize((28, 28), Image.Resampling.LANCZOS))
-            self.donut_icon_cache[key] = np.asarray(fb.resize((36, 36), Image.Resampling.LANCZOS))
+    def _site_domain(self, site_name: str) -> str | None:
+        return resolve_site_domain(site_name) or self.db.site_hosts.get(site_name.strip().lower())
+
+    def _set_item_icon(self, key: str, pil_img: Image.Image, is_fallback: bool = False):
+        self.list_icon_cache[key] = ImageTk.PhotoImage(fit_icon(pil_img, 28))
+        self.donut_icon_cache[key] = np.asarray(fit_icon(pil_img, 96))
+        if is_fallback:
             self.fallback_used.add(key)
+        else:
+            self.fallback_used.discard(key)
+
+    def _load_app_pil(self, exe_name: str, exe_path: str | None) -> Image.Image | None:
+        """Icon thật của ứng dụng; nhớ cả kết quả "không có" để không dò lại mỗi 5 giây."""
+        cache_key = (exe_name, exe_path or "")
+        if cache_key in self._app_pil_cache:
+            return self._app_pil_cache[cache_key]
+
+        saved_path = os.path.join(APP_DIR, "app_icons", app_icon_filename(exe_name))
+        saved_img = None
+        try:
+            with Image.open(saved_path) as saved:
+                saved_img = saved.convert("RGBA")
+        except OSError:
+            pass
+
+        img = extract_app_icon(exe_path)
+        if img is None:
+            img = saved_img
+        else:
+            img = fit_icon(img, ICON_SIZE)
+            if saved_img is None or saved_img.width < img.width:
+                # Giữ lại để ứng dụng gỡ cài đặt rồi vẫn hiện đúng hình trong lịch sử
+                try:
+                    os.makedirs(os.path.dirname(saved_path), exist_ok=True)
+                    img.save(saved_path, format="PNG")
+                except OSError:
+                    pass
+        self._app_pil_cache[cache_key] = img
+        return img
 
     def _get_running_exe_map(self) -> dict[str, str]:
         """Bản đồ tên .exe -> đường dẫn của các tiến trình đang chạy (quét 1 lần, dùng lại 30 giây)."""
@@ -1142,6 +1124,7 @@ class ActionDashApp:
         self.donut_icon_cache.clear()
         self.favicon_applied.clear()
         self.fallback_used.clear()
+        self._app_pil_cache.clear()
         with self.favicon_mgr._lock:
             self.favicon_mgr._pil_cache.clear()
 
@@ -1234,7 +1217,7 @@ class ActionDashApp:
         if force_refresh:
             self._day_items_cache.clear()
             self._exe_lookup_attempted.clear()
-            self._icon_extract_failed.clear()
+            self._app_pil_cache.clear()
             self._proc_exe_map = None
 
         if animate:
@@ -2655,9 +2638,10 @@ class ActionDashApp:
 
         active_days = sum(1 for r in weekly_rows if r[2] > 0)
         avg_week_sec = int(sum(r[2] for r in weekly_rows) / (active_days if active_days > 0 else 1))
+        avg_t = self._progress_for("average", monday, eased_t, self._anim_start_time)
         diff_pct = ((total_day_sec - avg_week_sec) / avg_week_sec * 100) if avg_week_sec > 0 else 0
         sign = "+" if diff_pct >= 0 else ""
-        self.cards[1][2].config(text=format_duration(avg_week_sec))
+        self.cards[1][2].config(text=format_duration(int(round(avg_week_sec * avg_t))) if avg_t > 0 else "0.0h")
         self.cards[1][3].config(text=truncate_text(f"Ngày {sel_short} {sign}{diff_pct:.0f}% so với TB tuần", max_kpi_sub))
 
         overall_peak_hour = max(overall_hourly_map, key=overall_hourly_map.get)
@@ -2681,6 +2665,8 @@ class ActionDashApp:
             self.cards[3][3].config(text="Không có hoạt động trong ngày")
 
         # 2. Biểu đồ cột Tuần
+        shown_bars = ("weeks", recent_weeks[0][1]) if recent_weeks else ("days", monday)
+        week_t = self._progress_for("week", shown_bars, eased_t, self._anim_start_time)
         if recent_weeks:
             week_bars, last_month = [], None
             for off, day, sec in recent_weeks:
@@ -2689,9 +2675,9 @@ class ActionDashApp:
                 label = f"{int(day[8:10])}\n" + (f"thg {month}" if month != last_month else "")
                 last_month = month
                 week_bars.append((off, label, sec))
-            self._draw_weekly_bar_chart(t, week_bars, selected=self.week_offset)
+            self._draw_weekly_bar_chart(t, week_bars, week_t, selected=self.week_offset)
         else:
-            self._draw_weekly_bar_chart(t, weekly_rows, selected=self.selected_date)
+            self._draw_weekly_bar_chart(t, weekly_rows, week_t, selected=self.selected_date)
 
         # 3. Biểu đồ giữa
         self._render_mid_chart(raw_t=raw_t, eased_t=eased_t)
@@ -2749,6 +2735,9 @@ class ActionDashApp:
         ax.set_facecolor(t["card"])
         for old_text in list(fig.texts):
             old_text.remove()
+        if not rows:  # Vừa chọn ứng dụng, dữ liệu tuần chưa tải xong
+            ax.axis("off")
+            return
         bottom, top = (0.17 if any("\n" in r[1] for r in rows) else 0.13), 0.90
         fig.subplots_adjust(left=0.12, right=0.98, bottom=bottom, top=top)
 
@@ -2815,14 +2804,23 @@ class ActionDashApp:
                 tick_lbl.set_color(t["fg"])
                 tick_lbl.set_fontweight("bold")
 
-    def _draw_weekly_bar_chart(self, t: dict, rows: list, selected):
-        """Hiện thẳng số thật, không chạy hiệu ứng: bấm sang ngày khác thì các cột vẫn y nguyên."""
-        state = (tuple(map(tuple, rows)), selected, self.theme_name, tuple(self.fig_week.get_size_inches()))
+    def _progress_for(self, part: str, content, eased_t: float, run_id: float) -> float:
+        """Tiến độ hiệu ứng (0 - 1) của một phần: chỉ chạy khi nội dung phần đó đổi (vd. sang tuần khác).
+
+        Bấm qua lại các ngày trong cùng tuần thì nội dung không đổi nên luôn trả về 1 (đứng yên),
+        kể cả khi bấm lúc hiệu ứng trước còn đang chạy dở. run_id là thời điểm bắt đầu lượt hiệu ứng.
+        """
+        if part not in self._part_runs or self._part_runs[part][0] != content:
+            self._part_runs[part] = (content, run_id)
+        return eased_t if self._part_runs[part][1] == run_id else 1.0
+
+    def _draw_weekly_bar_chart(self, t: dict, rows: list, eased_t: float, selected):
+        state = (tuple(map(tuple, rows)), eased_t, selected, self.theme_name, tuple(self.fig_week.get_size_inches()))
         if state == self._week_chart_state:
             return
         self._week_chart_state = state
         self.ax_week.clear()
-        self._draw_clean_bars(self.fig_week, self.ax_week, t, rows, selected, t["accent"], 1.0)
+        self._draw_clean_bars(self.fig_week, self.ax_week, t, rows, selected, t["accent"], eased_t)
         self.canvas_week.draw_idle()
 
     def _draw_hourly_radar_chart(self, t: dict, hourly_map: dict, peak_hour: int, peak_sec: int, raw_t: float):
@@ -2929,11 +2927,8 @@ class ActionDashApp:
 
     def _draw_app_weekly_bar_chart(self, t: dict, app_rows: list, monday, sunday, eased_t: float):
         # Chỉ chạy hiệu ứng khi đổi ứng dụng hoặc đổi tuần, không chạy lại khi bấm sang ngày khác
-        bars = (self.selected_app_exe, self.snapshot["monday"])
-        if eased_t >= 1.0:
-            self._mid_bars_shown = bars
-        elif bars == self._mid_bars_shown:
-            eased_t = 1.0
+        run_id = max(self._anim_start_time, self._mid_anim_start_time)
+        eased_t = self._progress_for("app_week", (self.selected_app_exe, monday), eased_t, run_id)
         total_app_week = sum(r[2] for r in app_rows)
         safe_name = truncate_text(self.selected_app_name or self.selected_app_exe, 24)
         self.mid_title.config(text=f"Tuần này • {safe_name}")
@@ -3070,7 +3065,10 @@ class ActionDashApp:
                         arr = self.donut_icon_cache.get(sl["exe"])
                         if arr is not None:
                             ab = AnnotationBbox(
-                                OffsetImage(arr, zoom=0.58 if is_hovered else 0.50),
+                                OffsetImage(
+                                    arr, zoom=(0.58 if is_hovered else 0.50) * 36 / arr.shape[0],
+                                    interpolation="lanczos", resample=True,
+                                ),
                                 (ix, iy),
                                 frameon=False,
                                 zorder=6,
@@ -3416,8 +3414,9 @@ class ActionDashApp:
                 "Hãy bấm chọn một ứng dụng hoặc trang web trong danh sách bên dưới để đặt giới hạn.",
             )
             return
-        exe_name = self.selected_app_exe
-        app_name = self.selected_app_name or exe_name
+        # Giới hạn của một trang tính chung cả lúc mở thường lẫn mở ẩn danh
+        exe_name = self.selected_app_exe.removesuffix(PRIVATE_SITE_SUFFIX.lower())
+        app_name = strip_private_suffix(self.selected_app_name or exe_name)
 
         minutes = dialogs.askinteger(
             "Giới hạn sử dụng hàng ngày",
