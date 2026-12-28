@@ -74,5 +74,6 @@ Khi khôi phục:
 | `report_exporter.py` | Báo cáo Excel |
 | `backup_transfer.py` | Sao lưu và khôi phục `.zip` |
 | `dialogs.py` | Hộp thoại và menu theo màu giao diện |
+| `rounded.py` | Nút, khung và hình vẽ bo góc |
 | `brand_colors.py` | Màu theo thương hiệu |
 | `fix_old_data.py` | Công cụ gộp tên trang web trong dữ liệu cũ |

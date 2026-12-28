@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+from tkinter import ttk
 import urllib.parse
 import urllib.request
 import uuid
@@ -23,6 +24,9 @@ except Exception:
 from PIL import Image, ImageDraw, ImageTk
 
 import dialogs
+from rounded import RoundButton, canvas_round_rect, round_corners, round_window
+
+SCROLLBAR_COLORS = {"bg": "#1E1F22", "pill": "#5C6069", "border": "#80848E"}  # Cửa sổ Focus luôn nền tối
 
 try:
     import psutil
@@ -294,7 +298,7 @@ def _make_badge_pil(label: str, is_web: bool = False, size=(20, 20)) -> Image.Im
     else:
         draw.rounded_rectangle((4, 4, 60, 60), radius=16, fill=color)
     ch = (label.strip()[0].upper()) if (label and label.strip()) else "?"
-    txt_col = "#0F172A" if color.upper() in LIGHT_HEXES else "#FFFFFF"
+    txt_col = "#1E1F22" if color.upper() in LIGHT_HEXES else "#FFFFFF"
     draw.text((23, 18), ch, fill=txt_col)
     return img.resize(size, Image.Resampling.LANCZOS)
 
@@ -770,20 +774,20 @@ class FocusModeManager:
             self._active_toast = toast
             toast.overrideredirect(True)
             toast.attributes("-topmost", True)
-            toast.configure(bg="#1E293B", highlightbackground="#3B82F6", highlightthickness=2)
+            toast.configure(bg="#2B2D31", highlightbackground="#3B82F6", highlightthickness=2)
 
             accent = "#059669" if self.pomo_phase == "focus" else "#D97706"
             bar = tk.Frame(toast, bg=accent, height=4)
             bar.pack(fill="x")
 
-            body = tk.Frame(toast, bg="#1E293B", padx=14, pady=10)
+            body = tk.Frame(toast, bg="#2B2D31", padx=14, pady=10)
             body.pack(fill="both", expand=True)
 
             tk.Label(
                 body,
                 text=title,
                 font=("Segoe UI", 10, "bold"),
-                bg="#1E293B",
+                bg="#2B2D31",
                 fg="#F8FAFC",
                 anchor="w",
             ).pack(fill="x")
@@ -792,17 +796,17 @@ class FocusModeManager:
                 body,
                 text=message,
                 font=("Segoe UI", 9),
-                bg="#1E293B",
+                bg="#2B2D31",
                 fg="#CBD5E1",
                 justify="left",
                 anchor="w",
             ).pack(fill="x", pady=(4, 6))
 
-            tk.Button(
+            RoundButton(
                 body,
                 text="Đóng",
                 font=("Segoe UI", 8, "bold"),
-                bg="#334155",
+                bg="#383A40",
                 fg="#F8FAFC",
                 relief="flat",
                 padx=10,
@@ -817,6 +821,7 @@ class FocusModeManager:
             sw = toast.winfo_screenwidth()
             sh = toast.winfo_screenheight()
             toast.geometry(f"{w}x{h}+{sw - w - 20}+{sh - h - 60}")
+            round_window(toast)
             toast.after(6000, lambda: toast.destroy() if toast.winfo_exists() else None)
         except Exception:
             pass
@@ -988,19 +993,19 @@ class _PomodoroFloatingWidget(tk.Toplevel):
         self.focus_manager = focus_manager
         self.overrideredirect(True)
         self.attributes("-topmost", True)
-        self.configure(bg="#0F172A", highlightbackground="#3B82F6", highlightthickness=1)
+        self.configure(bg="#1E1F22", highlightbackground="#3B82F6", highlightthickness=1)
 
         self._drag_x = 0
         self._drag_y = 0
 
-        self.wrap = tk.Frame(self, bg="#0F172A", padx=10, pady=6)
+        self.wrap = tk.Frame(self, bg="#1E1F22", padx=10, pady=6)
         self.wrap.pack(fill="both", expand=True)
 
         self.time_lbl = tk.Label(
             self.wrap,
             text="🍅 25:00",
             font=("Segoe UI", 11, "bold"),
-            bg="#0F172A",
+            bg="#1E1F22",
             fg="#34D399",
             cursor="fleur",
         )
@@ -1010,13 +1015,13 @@ class _PomodoroFloatingWidget(tk.Toplevel):
             self.wrap,
             text="• Sẵn sàng",
             font=("Segoe UI", 9, "bold"),
-            bg="#0F172A",
+            bg="#1E1F22",
             fg="#CBD5E1",
             cursor="fleur",
         )
         self.phase_lbl.pack(side="left", padx=(6, 10))
 
-        self.play_btn = tk.Button(
+        self.play_btn = RoundButton(
             self.wrap,
             text="▶",
             font=("Segoe UI", 9, "bold"),
@@ -1030,11 +1035,11 @@ class _PomodoroFloatingWidget(tk.Toplevel):
         )
         self.play_btn.pack(side="left", padx=(0, 4))
 
-        tk.Button(
+        RoundButton(
             self.wrap,
             text="⏭",
             font=("Segoe UI", 9),
-            bg="#334155",
+            bg="#383A40",
             fg="#F8FAFC",
             relief="flat",
             padx=6,
@@ -1043,12 +1048,12 @@ class _PomodoroFloatingWidget(tk.Toplevel):
             command=self.focus_manager.skip_pomo_phase,
         ).pack(side="left", padx=(0, 4))
 
-        tk.Button(
+        RoundButton(
             self.wrap,
             text="✕",
             font=("Segoe UI", 9),
-            bg="#1E293B",
-            fg="#94A3B8",
+            bg="#2B2D31",
+            fg="#949BA4",
             relief="flat",
             padx=6,
             pady=1,
@@ -1068,6 +1073,7 @@ class _PomodoroFloatingWidget(tk.Toplevel):
         h = max(36, self.winfo_reqheight() + 4)
         sw = self.winfo_screenwidth()
         self.geometry(f"{w}x{h}+{sw - w - 24}+18")
+        round_window(self)
 
     def _start_drag(self, event):
         self._drag_x = event.x
@@ -1122,15 +1128,15 @@ class _ScheduleEditDialog(tk.Toplevel):
     def __init__(self, parent, title_text: str, initial: dict | None = None, on_submit=None):
         super().__init__(parent)
         self.title(title_text)
-        self.configure(bg="#1E293B")
+        self.configure(bg="#2B2D31")
         self.transient(parent)
         self.grab_set()
         self.on_submit = on_submit
 
-        btn_row = tk.Frame(self, bg="#1E293B")
+        btn_row = tk.Frame(self, bg="#2B2D31")
         btn_row.pack(side="bottom", fill="x", padx=20, pady=(8, 16))
 
-        tk.Button(
+        RoundButton(
             btn_row,
             text="Tạo lịch" if initial is None else "Lưu thay đổi",
             font=("Segoe UI", 10, "bold"),
@@ -1145,13 +1151,13 @@ class _ScheduleEditDialog(tk.Toplevel):
             command=self._save,
         ).pack(side="right")
 
-        tk.Button(
+        RoundButton(
             btn_row,
             text="Hủy",
             font=("Segoe UI", 10),
-            bg="#334155",
+            bg="#383A40",
             fg="#E2E8F0",
-            activebackground="#475569",
+            activebackground="#5C6069",
             activeforeground="#FFFFFF",
             relief="flat",
             padx=16,
@@ -1164,63 +1170,63 @@ class _ScheduleEditDialog(tk.Toplevel):
             self,
             text=title_text,
             font=("Segoe UI", 12, "bold"),
-            bg="#1E293B",
+            bg="#2B2D31",
             fg="#F8FAFC",
         ).pack(anchor="w", padx=20, pady=(16, 12))
 
-        frm = tk.Frame(self, bg="#1E293B")
+        frm = tk.Frame(self, bg="#2B2D31")
         frm.pack(fill="both", expand=True, padx=20)
 
-        tk.Label(frm, text="Tên lịch tập trung:", font=("Segoe UI", 10), bg="#1E293B", fg="#CBD5E1").pack(anchor="w")
+        tk.Label(frm, text="Tên lịch tập trung:", font=("Segoe UI", 10), bg="#2B2D31", fg="#CBD5E1").pack(anchor="w")
         self.name_var = tk.StringVar(value=(initial or {}).get("name", "Tự học / Làm việc"))
         name_entry = tk.Entry(
             frm,
             textvariable=self.name_var,
             font=("Segoe UI", 10),
-            bg="#0F172A",
+            bg="#1E1F22",
             fg="#F8FAFC",
             insertbackground="#F8FAFC",
             relief="flat",
         )
         name_entry.pack(fill="x", ipady=5, pady=(4, 12))
 
-        time_row = tk.Frame(frm, bg="#1E293B")
+        time_row = tk.Frame(frm, bg="#2B2D31")
         time_row.pack(fill="x", pady=(0, 12))
         time_row.columnconfigure(0, weight=1)
         time_row.columnconfigure(1, weight=1)
 
-        left_t = tk.Frame(time_row, bg="#1E293B")
+        left_t = tk.Frame(time_row, bg="#2B2D31")
         left_t.grid(row=0, column=0, sticky="ew", padx=(0, 10))
-        tk.Label(left_t, text="Giờ bắt đầu (HH:MM):", font=("Segoe UI", 10), bg="#1E293B", fg="#CBD5E1").pack(anchor="w")
+        tk.Label(left_t, text="Giờ bắt đầu (HH:MM):", font=("Segoe UI", 10), bg="#2B2D31", fg="#CBD5E1").pack(anchor="w")
         self.start_var = tk.StringVar(value=(initial or {}).get("start", "08:00"))
         tk.Entry(
             left_t,
             textvariable=self.start_var,
             font=("Segoe UI", 10),
-            bg="#0F172A",
+            bg="#1E1F22",
             fg="#F8FAFC",
             insertbackground="#F8FAFC",
             relief="flat",
         ).pack(fill="x", ipady=5, pady=(4, 0))
 
-        right_t = tk.Frame(time_row, bg="#1E293B")
+        right_t = tk.Frame(time_row, bg="#2B2D31")
         right_t.grid(row=0, column=1, sticky="ew", padx=(10, 0))
-        tk.Label(right_t, text="Giờ kết thúc (HH:MM):", font=("Segoe UI", 10), bg="#1E293B", fg="#CBD5E1").pack(anchor="w")
+        tk.Label(right_t, text="Giờ kết thúc (HH:MM):", font=("Segoe UI", 10), bg="#2B2D31", fg="#CBD5E1").pack(anchor="w")
         self.end_var = tk.StringVar(value=(initial or {}).get("end", "11:10"))
         tk.Entry(
             right_t,
             textvariable=self.end_var,
             font=("Segoe UI", 10),
-            bg="#0F172A",
+            bg="#1E1F22",
             fg="#F8FAFC",
             insertbackground="#F8FAFC",
             relief="flat",
         ).pack(fill="x", ipady=5, pady=(4, 0))
 
-        tk.Label(frm, text="Ngày áp dụng trong tuần:", font=("Segoe UI", 10), bg="#1E293B", fg="#CBD5E1").pack(
+        tk.Label(frm, text="Ngày áp dụng trong tuần:", font=("Segoe UI", 10), bg="#2B2D31", fg="#CBD5E1").pack(
             anchor="w", pady=(0, 6)
         )
-        days_row = tk.Frame(frm, bg="#1E293B")
+        days_row = tk.Frame(frm, bg="#2B2D31")
         days_row.pack(fill="x", pady=(0, 10))
 
         init_days = set((initial or {}).get("days", [0, 1, 2, 3, 4]))
@@ -1234,10 +1240,10 @@ class _ScheduleEditDialog(tk.Toplevel):
                 text=lbl,
                 variable=v,
                 font=("Segoe UI", 9, "bold"),
-                bg="#1E293B",
+                bg="#2B2D31",
                 fg="#E2E8F0",
-                selectcolor="#0F172A",
-                activebackground="#1E293B",
+                selectcolor="#1E1F22",
+                activebackground="#2B2D31",
                 activeforeground="#38BDF8",
                 anchor="w",
             )
@@ -1254,6 +1260,7 @@ class _ScheduleEditDialog(tk.Toplevel):
         self.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
         self.minsize(w, h)
         dialogs.style_titlebar(self)
+        self._round_entries(self)
         name_entry.focus_set()
 
     def _save(self):
@@ -1288,26 +1295,33 @@ class _ScheduleEditDialog(tk.Toplevel):
             self.on_submit(name, start, end, days)
         self.destroy()
 
+    def _round_entries(self, parent):
+        for child in parent.winfo_children():
+            if isinstance(child, tk.Entry):
+                round_corners(child, 6)
+            else:
+                self._round_entries(child)
+
 
 class _IconPresetDropdown(tk.Frame):
     """Nút chọn nhanh ứng dụng / trang web có hiển thị icon thật và menu thả xuống trực quan."""
 
     def __init__(self, parent, items: list[tuple[str, str, str]], icon_resolver: _FocusIconResolver):
-        super().__init__(parent, bg="#0F172A", highlightbackground="#334155", highlightthickness=1)
+        super().__init__(parent, bg="#1E1F22", highlightbackground="#383A40", highlightthickness=1)
         self.items = items
         self.icon_resolver = icon_resolver
         self.selected_idx = 0
         self._popup: tk.Toplevel | None = None
 
         self.configure(cursor="hand2")
-        self.icon_lbl = tk.Label(self, bg="#0F172A", cursor="hand2")
+        self.icon_lbl = tk.Label(self, bg="#1E1F22", cursor="hand2")
         self.icon_lbl.pack(side="left", padx=(8, 6), pady=5)
 
         self.text_lbl = tk.Label(
             self,
             text="",
             font=("Segoe UI", 9, "bold"),
-            bg="#0F172A",
+            bg="#1E1F22",
             fg="#F8FAFC",
             anchor="w",
             cursor="hand2",
@@ -1318,8 +1332,8 @@ class _IconPresetDropdown(tk.Frame):
             self,
             text="▾",
             font=("Segoe UI", 10, "bold"),
-            bg="#0F172A",
-            fg="#94A3B8",
+            bg="#1E1F22",
+            fg="#949BA4",
             cursor="hand2",
         )
         self.arrow_lbl.pack(side="right", padx=(4, 8), pady=5)
@@ -1328,6 +1342,7 @@ class _IconPresetDropdown(tk.Frame):
             w.bind("<Button-1>", self._toggle_popup)
 
         self.refresh_display()
+        round_corners(self, 7)
 
     def get_selected(self) -> tuple[str, str, str]:
         return self.items[self.selected_idx]
@@ -1361,11 +1376,12 @@ class _IconPresetDropdown(tk.Frame):
         pop = tk.Toplevel(self)
         self._popup = pop
         pop.overrideredirect(True)
-        pop.configure(bg="#1E293B", highlightbackground="#3B82F6", highlightthickness=1)
+        pop.configure(bg="#2B2D31", highlightbackground="#3B82F6", highlightthickness=1)
         pop.geometry(f"{w}x{h}+{x}+{y}")
 
-        canvas = tk.Canvas(pop, bg="#0F172A", highlightthickness=0)
-        sb = tk.Scrollbar(pop, orient="vertical", command=canvas.yview)
+        canvas = tk.Canvas(pop, bg="#1E1F22", highlightthickness=0)
+        sb = ttk.Scrollbar(pop, orient="vertical", command=canvas.yview)
+        dialogs.style_scrollbars(sb, prefix="Focus", colors=SCROLLBAR_COLORS)
         canvas.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         canvas.pack(side="left", fill="both", expand=True)
@@ -1382,9 +1398,9 @@ class _IconPresetDropdown(tk.Frame):
                 if idx == self.selected_idx:
                     bg = "#1D4ED8"
                 elif idx == hovered_idx[0]:
-                    bg = "#1E293B"
+                    bg = "#2B2D31"
                 else:
-                    bg = "#0F172A"
+                    bg = "#1E1F22"
                 canvas.create_rectangle(0, y0, cw, y1, fill=bg, outline="")
                 tk_img = self.icon_resolver.get_icon(kind, key, label)
                 canvas.create_image(20, y0 + row_h / 2, image=tk_img)
@@ -1424,6 +1440,7 @@ class _IconPresetDropdown(tk.Frame):
         pop.bind("<Escape>", lambda _e: self._close_popup())
 
         redraw_rows()
+        round_window(pop)
         pop.focus_force()
 
 
@@ -1434,7 +1451,7 @@ class FocusModeWindow(tk.Toplevel):
         self.focus_manager.attach_tk_root(parent_root)
 
         self.title("Chế độ Tập trung & Pomodoro")
-        self.configure(bg="#0F172A")
+        self.configure(bg="#1E1F22")
         self.transient(parent_root)
 
         self.icon_resolver = _FocusIconResolver(on_async_ready=self._on_async_icons_updated)
@@ -1479,13 +1496,13 @@ class FocusModeWindow(tk.Toplevel):
         self._draw_whitelist_canvas()
 
     def _build_header(self):
-        hdr = tk.Frame(self, bg="#1E293B")
+        hdr = tk.Frame(self, bg="#2B2D31")
         hdr.pack(fill="x")
 
-        right = tk.Frame(hdr, bg="#1E293B")
+        right = tk.Frame(hdr, bg="#2B2D31")
         right.pack(side="right", padx=18, pady=12)
 
-        self.master_btn = tk.Button(
+        self.master_btn = RoundButton(
             right,
             text="",
             font=("Segoe UI", 10, "bold"),
@@ -1503,23 +1520,23 @@ class FocusModeWindow(tk.Toplevel):
             text="Tập trung ngay (bỏ qua giờ)",
             variable=self.force_var,
             font=("Segoe UI", 9, "bold"),
-            bg="#1E293B",
+            bg="#2B2D31",
             fg="#CBD5E1",
-            selectcolor="#0F172A",
-            activebackground="#1E293B",
+            selectcolor="#1E1F22",
+            activebackground="#2B2D31",
             activeforeground="#38BDF8",
             command=self._on_toggle_force,
         )
         self.force_cb.pack(side="right", padx=(0, 14))
 
-        left = tk.Frame(hdr, bg="#1E293B")
+        left = tk.Frame(hdr, bg="#2B2D31")
         left.pack(side="left", fill="both", expand=True, padx=(18, 10), pady=12)
 
         tk.Label(
             left,
             text="🎯 CHẾ ĐỘ TẬP TRUNG (FOCUS MODE)",
             font=("Segoe UI", 12, "bold"),
-            bg="#1E293B",
+            bg="#2B2D31",
             fg="#F8FAFC",
             anchor="w",
         ).pack(fill="x")
@@ -1528,8 +1545,8 @@ class FocusModeWindow(tk.Toplevel):
             left,
             text="",
             font=("Segoe UI", 9),
-            bg="#1E293B",
-            fg="#94A3B8",
+            bg="#2B2D31",
+            fg="#949BA4",
             anchor="w",
         )
         self.status_lbl.pack(fill="x", pady=(2, 0))
@@ -1537,8 +1554,8 @@ class FocusModeWindow(tk.Toplevel):
     def _build_pomodoro_bar(self):
         pomo_card = tk.Frame(
             self,
-            bg="#1E293B",
-            highlightbackground="#334155",
+            bg="#2B2D31",
+            highlightbackground="#383A40",
             highlightthickness=1,
             padx=16,
             pady=10,
@@ -1546,16 +1563,16 @@ class FocusModeWindow(tk.Toplevel):
         pomo_card.pack(fill="x", padx=16, pady=(12, 0))
 
         # Cụm nút điều khiển bên phải neo trước
-        ctrl_right = tk.Frame(pomo_card, bg="#1E293B")
+        ctrl_right = tk.Frame(pomo_card, bg="#2B2D31")
         ctrl_right.pack(side="right")
 
-        tk.Button(
+        RoundButton(
             ctrl_right,
             text="📌 Cửa sổ nổi",
             font=("Segoe UI", 9, "bold"),
-            bg="#334155",
+            bg="#383A40",
             fg="#F8FAFC",
-            activebackground="#475569",
+            activebackground="#5C6069",
             activeforeground="#FFFFFF",
             relief="flat",
             padx=10,
@@ -1564,7 +1581,7 @@ class FocusModeWindow(tk.Toplevel):
             command=self.focus_manager.open_floating_widget,
         ).pack(side="right")
 
-        self.pomo_stop_btn = tk.Button(
+        self.pomo_stop_btn = RoundButton(
             ctrl_right,
             text="⏹ Dừng",
             font=("Segoe UI", 9, "bold"),
@@ -1580,13 +1597,13 @@ class FocusModeWindow(tk.Toplevel):
         )
         self.pomo_stop_btn.pack(side="right", padx=(0, 6))
 
-        self.pomo_skip_btn = tk.Button(
+        self.pomo_skip_btn = RoundButton(
             ctrl_right,
             text="⏭ Bỏ qua hiệp",
             font=("Segoe UI", 9, "bold"),
-            bg="#334155",
+            bg="#383A40",
             fg="#E2E8F0",
-            activebackground="#475569",
+            activebackground="#5C6069",
             activeforeground="#FFFFFF",
             relief="flat",
             padx=10,
@@ -1596,7 +1613,7 @@ class FocusModeWindow(tk.Toplevel):
         )
         self.pomo_skip_btn.pack(side="right", padx=(0, 6))
 
-        self.pomo_start_btn = tk.Button(
+        self.pomo_start_btn = RoundButton(
             ctrl_right,
             text="▶ Bắt đầu Pomodoro",
             font=("Segoe UI", 9, "bold"),
@@ -1613,17 +1630,17 @@ class FocusModeWindow(tk.Toplevel):
         self.pomo_start_btn.pack(side="right", padx=(0, 6))
 
         # Cụm đồng hồ & thông tin bên trái
-        info_left = tk.Frame(pomo_card, bg="#1E293B")
+        info_left = tk.Frame(pomo_card, bg="#2B2D31")
         info_left.pack(side="left", fill="both", expand=True)
 
-        top_row = tk.Frame(info_left, bg="#1E293B")
+        top_row = tk.Frame(info_left, bg="#2B2D31")
         top_row.pack(fill="x")
 
         self.pomo_clock_lbl = tk.Label(
             top_row,
             text="🍅 25:00",
             font=("Segoe UI", 14, "bold"),
-            bg="#1E293B",
+            bg="#2B2D31",
             fg="#34D399",
         )
         self.pomo_clock_lbl.pack(side="left")
@@ -1632,16 +1649,16 @@ class FocusModeWindow(tk.Toplevel):
             top_row,
             text="Pomodoro đồng bộ Focus Mode • Sẵn sàng",
             font=("Segoe UI", 10, "bold"),
-            bg="#1E293B",
+            bg="#2B2D31",
             fg="#F8FAFC",
         )
         self.pomo_phase_lbl.pack(side="left", padx=(10, 0))
 
         # Hàng chỉnh nhanh số phút (Tập trung / Nghỉ ngắn / Nghỉ dài)
-        cfg_row = tk.Frame(info_left, bg="#1E293B")
+        cfg_row = tk.Frame(info_left, bg="#2B2D31")
         cfg_row.pack(fill="x", pady=(4, 0))
 
-        tk.Label(cfg_row, text="Tập trung (phút):", font=("Segoe UI", 9), bg="#1E293B", fg="#94A3B8").pack(side="left")
+        tk.Label(cfg_row, text="Tập trung (phút):", font=("Segoe UI", 9), bg="#2B2D31", fg="#949BA4").pack(side="left")
         self.pomo_focus_var = tk.StringVar(value=str(self.focus_manager.pomo_focus_min))
         tk.Spinbox(
             cfg_row,
@@ -1650,14 +1667,14 @@ class FocusModeWindow(tk.Toplevel):
             width=4,
             textvariable=self.pomo_focus_var,
             font=("Segoe UI", 9, "bold"),
-            bg="#0F172A",
+            bg="#1E1F22",
             fg="#F8FAFC",
-            buttonbackground="#334155",
+            buttonbackground="#383A40",
             relief="flat",
             command=self._apply_pomo_config,
         ).pack(side="left", padx=(4, 12))
 
-        tk.Label(cfg_row, text="Nghỉ ngắn (phút):", font=("Segoe UI", 9), bg="#1E293B", fg="#94A3B8").pack(side="left")
+        tk.Label(cfg_row, text="Nghỉ ngắn (phút):", font=("Segoe UI", 9), bg="#2B2D31", fg="#949BA4").pack(side="left")
         self.pomo_short_var = tk.StringVar(value=str(self.focus_manager.pomo_short_min))
         tk.Spinbox(
             cfg_row,
@@ -1666,14 +1683,14 @@ class FocusModeWindow(tk.Toplevel):
             width=4,
             textvariable=self.pomo_short_var,
             font=("Segoe UI", 9, "bold"),
-            bg="#0F172A",
+            bg="#1E1F22",
             fg="#F8FAFC",
-            buttonbackground="#334155",
+            buttonbackground="#383A40",
             relief="flat",
             command=self._apply_pomo_config,
         ).pack(side="left", padx=(4, 12))
 
-        tk.Label(cfg_row, text="Nghỉ dài (phút):", font=("Segoe UI", 9), bg="#1E293B", fg="#94A3B8").pack(side="left")
+        tk.Label(cfg_row, text="Nghỉ dài (phút):", font=("Segoe UI", 9), bg="#2B2D31", fg="#949BA4").pack(side="left")
         self.pomo_long_var = tk.StringVar(value=str(self.focus_manager.pomo_long_min))
         tk.Spinbox(
             cfg_row,
@@ -1682,14 +1699,14 @@ class FocusModeWindow(tk.Toplevel):
             width=4,
             textvariable=self.pomo_long_var,
             font=("Segoe UI", 9, "bold"),
-            bg="#0F172A",
+            bg="#1E1F22",
             fg="#F8FAFC",
-            buttonbackground="#334155",
+            buttonbackground="#383A40",
             relief="flat",
             command=self._apply_pomo_config,
         ).pack(side="left", padx=(4, 10))
 
-        tk.Button(
+        RoundButton(
             cfg_row,
             text="Lưu phút",
             font=("Segoe UI", 8, "bold"),
@@ -1703,6 +1720,7 @@ class FocusModeWindow(tk.Toplevel):
             cursor="hand2",
             command=self._apply_pomo_config,
         ).pack(side="left")
+        round_corners(pomo_card)
 
     def _apply_pomo_config(self):
         try:
@@ -1766,20 +1784,20 @@ class FocusModeWindow(tk.Toplevel):
         self._refresh_header_status()
 
     def _build_body(self):
-        body = tk.Frame(self, bg="#0F172A")
+        body = tk.Frame(self, bg="#1E1F22")
         body.pack(fill="both", expand=True, padx=16, pady=12)
         body.columnconfigure(0, weight=1, uniform="focus_cols")
         body.columnconfigure(1, weight=1, uniform="focus_cols")
         body.rowconfigure(0, weight=1)
 
         # --- CỘT TRÁI: Lịch tập trung ---
-        left_col = tk.Frame(body, bg="#1E293B")
+        left_col = tk.Frame(body, bg="#2B2D31")
         left_col.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
 
-        l_top = tk.Frame(left_col, bg="#1E293B")
+        l_top = tk.Frame(left_col, bg="#2B2D31")
         l_top.pack(fill="x", padx=16, pady=(14, 10))
 
-        tk.Button(
+        RoundButton(
             l_top,
             text="+ Thêm lịch",
             font=("Segoe UI", 9, "bold"),
@@ -1798,26 +1816,27 @@ class FocusModeWindow(tk.Toplevel):
             l_top,
             text="📅 Lịch tập trung",
             font=("Segoe UI", 11, "bold"),
-            bg="#1E293B",
+            bg="#2B2D31",
             fg="#F8FAFC",
             anchor="w",
         ).pack(side="left", fill="x", expand=True)
 
-        self.sched_container = tk.Frame(left_col, bg="#1E293B")
+        self.sched_container = tk.Frame(left_col, bg="#2B2D31")
         self.sched_container.pack(fill="both", expand=True, padx=14, pady=(0, 14))
+        round_corners(left_col)
 
         # --- CỘT PHẢI: Danh sách trắng ---
-        right_col = tk.Frame(body, bg="#1E293B")
+        right_col = tk.Frame(body, bg="#2B2D31")
         right_col.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
 
-        r_top = tk.Frame(right_col, bg="#1E293B")
+        r_top = tk.Frame(right_col, bg="#2B2D31")
         r_top.pack(fill="x", padx=16, pady=(14, 8))
 
         tk.Label(
             r_top,
             text="✅ Danh sách trắng (Được phép dùng)",
             font=("Segoe UI", 11, "bold"),
-            bg="#1E293B",
+            bg="#2B2D31",
             fg="#F8FAFC",
             anchor="w",
         ).pack(fill="x")
@@ -1826,17 +1845,17 @@ class FocusModeWindow(tk.Toplevel):
             r_top,
             text="Mở ứng dụng hoặc trang web ngoài danh sách này khi đang tập trung sẽ bị nhắc và tự động đóng.",
             font=("Segoe UI", 9),
-            bg="#1E293B",
-            fg="#94A3B8",
+            bg="#2B2D31",
+            fg="#949BA4",
             wraplength=410,
             justify="left",
             anchor="w",
         ).pack(fill="x", pady=(3, 0))
 
-        add_bar = tk.Frame(right_col, bg="#1E293B")
+        add_bar = tk.Frame(right_col, bg="#2B2D31")
         add_bar.pack(fill="x", padx=16, pady=(6, 8))
 
-        tk.Button(
+        RoundButton(
             add_bar,
             text="+ Chọn",
             font=("Segoe UI", 9, "bold"),
@@ -1857,16 +1876,16 @@ class FocusModeWindow(tk.Toplevel):
         self.preset_dropdown = _IconPresetDropdown(add_bar, preset_items, self.icon_resolver)
         self.preset_dropdown.pack(side="left", fill="x", expand=True)
 
-        custom_bar = tk.Frame(right_col, bg="#1E293B")
+        custom_bar = tk.Frame(right_col, bg="#2B2D31")
         custom_bar.pack(fill="x", padx=16, pady=(0, 10))
 
-        tk.Button(
+        RoundButton(
             custom_bar,
             text="+ Thêm",
             font=("Segoe UI", 9, "bold"),
-            bg="#334155",
+            bg="#383A40",
             fg="#F8FAFC",
-            activebackground="#475569",
+            activebackground="#5C6069",
             activeforeground="#FFFFFF",
             relief="flat",
             padx=12,
@@ -1878,17 +1897,18 @@ class FocusModeWindow(tk.Toplevel):
         self.custom_entry = tk.Entry(
             custom_bar,
             font=("Segoe UI", 9),
-            bg="#0F172A",
+            bg="#1E1F22",
             fg="#F8FAFC",
             insertbackground="#F8FAFC",
             relief="flat",
         )
         self.custom_entry.pack(side="left", fill="x", expand=True, ipady=5)
+        round_corners(self.custom_entry, 7)
         self.custom_entry.insert(0, "Nhập tên .exe hoặc trang web (vd: obsidian.exe)")
         self.custom_entry.bind("<FocusIn>", self._clear_placeholder)
         self.custom_entry.bind("<Return>", lambda _e: self._add_custom_item())
 
-        tk.Button(
+        RoundButton(
             right_col,
             text="🗑️ Xóa mục đang chọn khỏi danh sách trắng",
             font=("Segoe UI", 9, "bold"),
@@ -1902,15 +1922,18 @@ class FocusModeWindow(tk.Toplevel):
             command=self._remove_selected_wl,
         ).pack(side="bottom", fill="x", padx=16, pady=(0, 14))
 
-        list_frame = tk.Frame(right_col, bg="#0F172A", highlightbackground="#334155", highlightthickness=1)
+        list_frame = tk.Frame(right_col, bg="#1E1F22", highlightbackground="#383A40", highlightthickness=1)
         list_frame.pack(fill="both", expand=True, padx=16, pady=(0, 10))
 
-        self.wl_canvas = tk.Canvas(list_frame, bg="#0F172A", highlightthickness=0, cursor="hand2")
-        sb = tk.Scrollbar(list_frame, orient="vertical", command=self.wl_canvas.yview)
+        self.wl_canvas = tk.Canvas(list_frame, bg="#1E1F22", highlightthickness=0, cursor="hand2")
+        sb = ttk.Scrollbar(list_frame, orient="vertical", command=self.wl_canvas.yview)
+        dialogs.style_scrollbars(sb, prefix="Focus", colors=SCROLLBAR_COLORS)
         self.wl_canvas.configure(yscrollcommand=sb.set)
 
         sb.pack(side="right", fill="y")
         self.wl_canvas.pack(side="left", fill="both", expand=True)
+        round_corners(list_frame, 8)
+        round_corners(right_col)
 
         self.wl_canvas.bind("<Configure>", lambda _e: self._draw_whitelist_canvas())
         self.wl_canvas.bind("<Motion>", self._on_wl_motion)
@@ -2019,26 +2042,26 @@ class FocusModeWindow(tk.Toplevel):
                 self.sched_container,
                 text="Chưa có lịch nào. Bấm '+ Thêm lịch' ở trên để tạo.",
                 font=("Segoe UI", 9),
-                bg="#1E293B",
-                fg="#94A3B8",
+                bg="#2B2D31",
+                fg="#949BA4",
             ).pack(pady=24)
             return
 
         for sched in self.focus_manager.schedules:
             is_on = sched.get("enabled", True)
-            card = tk.Frame(self.sched_container, bg="#0F172A", bd=0)
+            card = tk.Frame(self.sched_container, bg="#1E1F22", bd=0)
             card.pack(fill="x", pady=5)
 
-            ctrl_box = tk.Frame(card, bg="#0F172A")
+            ctrl_box = tk.Frame(card, bg="#1E1F22")
             ctrl_box.pack(side="right", padx=(6, 10), pady=10)
 
-            dots_btn = tk.Button(
+            dots_btn = RoundButton(
                 ctrl_box,
                 text="⋮",
                 font=("Segoe UI", 12, "bold"),
-                bg="#0F172A",
+                bg="#1E1F22",
                 fg="#CBD5E1",
-                activebackground="#1E293B",
+                activebackground="#2B2D31",
                 activeforeground="#FFFFFF",
                 relief="flat",
                 padx=6,
@@ -2048,12 +2071,12 @@ class FocusModeWindow(tk.Toplevel):
             dots_btn.configure(command=lambda b=dots_btn, s=sched: self._show_schedule_menu(b, s))
             dots_btn.pack(side="right")
 
-            tk.Button(
+            RoundButton(
                 ctrl_box,
                 text="BẬT" if is_on else "TẮT",
                 font=("Segoe UI", 8, "bold"),
-                bg="#059669" if is_on else "#334155",
-                fg="#FFFFFF" if is_on else "#94A3B8",
+                bg="#059669" if is_on else "#383A40",
+                fg="#FFFFFF" if is_on else "#949BA4",
                 relief="flat",
                 padx=10,
                 pady=4,
@@ -2061,15 +2084,15 @@ class FocusModeWindow(tk.Toplevel):
                 command=lambda sid=sched["id"]: (self.focus_manager.toggle_schedule(sid), self._refresh_all()),
             ).pack(side="right", padx=(0, 4))
 
-            info_box = tk.Frame(card, bg="#0F172A")
+            info_box = tk.Frame(card, bg="#1E1F22")
             info_box.pack(side="left", fill="both", expand=True, padx=(14, 4), pady=10)
 
             tk.Label(
                 info_box,
                 text=sched.get("name", "Lịch tập trung"),
                 font=("Segoe UI", 10, "bold"),
-                bg="#0F172A",
-                fg="#F8FAFC" if is_on else "#64748B",
+                bg="#1E1F22",
+                fg="#F8FAFC" if is_on else "#80848E",
                 anchor="w",
             ).pack(fill="x")
 
@@ -2077,10 +2100,11 @@ class FocusModeWindow(tk.Toplevel):
                 info_box,
                 text=f"⏰ {sched.get('start')} – {sched.get('end')}  •  {_format_days_summary(sched.get('days', []))}",
                 font=("Segoe UI", 9),
-                bg="#0F172A",
-                fg="#38BDF8" if is_on else "#475569",
+                bg="#1E1F22",
+                fg="#38BDF8" if is_on else "#5C6069",
                 anchor="w",
             ).pack(fill="x", pady=(3, 0))
+            round_corners(card)
 
     def _refresh_whitelist(self):
         items: list[tuple[str, str, str]] = []
@@ -2107,7 +2131,7 @@ class FocusModeWindow(tk.Toplevel):
                 w / 2,
                 h / 2,
                 text="Danh sách trắng đang trống",
-                fill="#64748B",
+                fill="#80848E",
                 font=("Segoe UI", 9),
             )
             c.configure(scrollregion=(0, 0, w, h))
@@ -2120,9 +2144,9 @@ class FocusModeWindow(tk.Toplevel):
             is_hov = idx == self._wl_hovered_idx
 
             if is_sel:
-                c.create_rectangle(4, y0, w - 4, y1, fill="#1D4ED8", outline="#3B82F6", width=1)
+                canvas_round_rect(c, 4, y0, w - 4, y1, 8, fill="#1D4ED8", outline="#3B82F6", width=1)
             elif is_hov:
-                c.create_rectangle(4, y0, w - 4, y1, fill="#1E293B", outline="")
+                canvas_round_rect(c, 4, y0, w - 4, y1, 8, fill="#2B2D31", outline="")
 
             tk_img = self.icon_resolver.get_icon(kind, key, lbl)
             c.create_image(24, (y0 + y1) / 2, image=tk_img)
@@ -2198,11 +2222,11 @@ class FocusModeWindow(tk.Toplevel):
                     fg="#FBBF24",
                 )
         else:
-            self.master_btn.configure(text="⚪ ĐANG TẮT", bg="#334155", fg="#E2E8F0")
+            self.master_btn.configure(text="⚪ ĐANG TẮT", bg="#383A40", fg="#E2E8F0")
             if self.focus_manager.pomo_running and self.focus_manager.pomo_phase in ("short_break", "long_break"):
                 self.status_lbl.configure(text="Đang trong giờ nghỉ Pomodoro (tạm mở khóa)", fg="#38BDF8")
             else:
-                self.status_lbl.configure(text="Chế độ tập trung đang tắt", fg="#94A3B8")
+                self.status_lbl.configure(text="Chế độ tập trung đang tắt", fg="#949BA4")
 
     def _refresh_all(self):
         self._refresh_header_status()

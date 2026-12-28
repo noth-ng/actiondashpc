@@ -13,6 +13,7 @@ from report_exporter import prompt_export_excel
 from backup_transfer import BackupError, app_icon_filename, create_backup_zip, restore_backup_zip
 from focus_mode import FocusModeManager, FocusModeWindow
 import dialogs
+from rounded import RoundButton, canvas_round_rect, refresh_rounded, round_corners
 from brand_colors import get_brand_border_color, get_brand_color
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
@@ -54,8 +55,11 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 from matplotlib.offsetbox import AnnotationBbox, OffsetImage
 from matplotlib.patches import Wedge
-from matplotlib.ticker import FuncFormatter, MultipleLocator
+from matplotlib import rcParams
+from matplotlib.patches import FancyBboxPatch
 import numpy as np
+
+rcParams["font.family"] = ["Segoe UI", "DejaVu Sans"]  # Cùng phông chữ với phần còn lại của app
 from PIL import Image, ImageDraw, ImageTk
 import psutil
 import pystray
@@ -344,6 +348,20 @@ def resolve_site_domain(sub_title: str) -> str | None:
     return None
 
 
+def is_mouse_button_down() -> bool:
+    # Kiểm cả hai nút vì người thuận tay trái có thể đã đổi nút chuột
+    return any(ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000 for vk in (0x01, 0x02))
+
+
+def set_window_redraw(widget, enabled: bool):
+    """Tạm ngừng hoặc cho phép Windows cập nhật hình của widget và mọi thứ bên trong."""
+    hwnd = ctypes.c_void_p(widget.winfo_id())
+    ctypes.windll.user32.SendMessageW(hwnd, 0x000B, ctypes.c_void_p(int(enabled)), None)  # WM_SETREDRAW
+    if enabled:
+        # RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW
+        ctypes.windll.user32.RedrawWindow(hwnd, None, None, 0x0001 | 0x0080 | 0x0100)
+
+
 def format_duration(seconds: int) -> str:
     hours = seconds // 3600
     minutes = (seconds % 3600) // 60
@@ -368,28 +386,12 @@ def format_vn_natural(seconds: int) -> str:
     return f"{mins} phút"
 
 
-def format_bar_label(seconds: int) -> str:
-    if seconds <= 0:
-        return ""
-    if seconds < 60:
-        return f"{seconds}s"
-    total_mins = round(seconds / 60)
-    if total_mins < 60:
-        return f"{total_mins}p"
-    h = total_mins // 60
-    m = total_mins % 60
-    return f"{h}g" if m == 0 else f"{h}g {m}p"
-
-
-def format_axis_minutes(val, _pos=None) -> str:
-    mins = int(round(val))
-    if mins <= 0:
-        return "0p"
-    if mins < 60:
-        return f"{mins}p"
-    h = mins // 60
-    m = mins % 60
-    return f"{h}g" if m == 0 else f"{h}g {m}p"
+def format_axis_time(seconds: int) -> str:
+    """Nhãn ngắn cho cột mốc giờ: 0, 30p, 1g, 1g30, 40g."""
+    hours, mins = seconds // 3600, seconds % 3600 // 60
+    if not hours:
+        return f"{mins}p" if mins else "0"
+    return f"{hours}g{mins:02d}" if mins else f"{hours}g"
 
 
 def format_vn_hour_name(hour: int) -> str:
@@ -740,6 +742,8 @@ class ActionDashApp:
         self.tray_icon = None
         self._layout_mode = None  # "wide" | "medium" | "compact"
         self._resize_after_id = None
+        self._laid_out_size = None      # Kích thước cửa sổ đã sắp xếp nội dung gần nhất
+        self._redraw_paused = False     # Đang tạm ngừng cập nhật màn hình để sắp xếp lại
         self._header_layout = (None, False)  # (nút nằm dòng riêng, cửa sổ hẹp)
 
         self.list_icon_cache: dict[str, ImageTk.PhotoImage] = {}
@@ -1905,7 +1909,7 @@ class ActionDashApp:
         self.header_right = tk.Frame(self.header)
         self.header_right.pack(side="right")
 
-        self.theme_btn = tk.Button(
+        self.theme_btn = RoundButton(
             self.header_right,
             text="☀ Chế độ Sáng",
             font=("Segoe UI", 9, "bold"),
@@ -1918,7 +1922,7 @@ class ActionDashApp:
         self.theme_btn.pack(side="right")
 
         autostart_text = f"Cùng Win: {'BẬT' if is_autostart_enabled() else 'TẮT'}"
-        self.autostart_btn = tk.Button(
+        self.autostart_btn = RoundButton(
             self.header_right,
             text=autostart_text,
             font=("Segoe UI", 9),
@@ -1930,7 +1934,7 @@ class ActionDashApp:
         )
         self.autostart_btn.pack(side="right", padx=6)
 
-        self.refresh_btn = tk.Button(
+        self.refresh_btn = RoundButton(
             self.header_right,
             text="↻ Làm mới",
             font=("Segoe UI", 9),
@@ -1943,7 +1947,7 @@ class ActionDashApp:
         self.refresh_btn.pack(side="right")
 
         # Nút Xuất báo cáo Excel
-        self.export_btn = tk.Button(
+        self.export_btn = RoundButton(
             self.header_right,
             text="📊 Xuất Excel",
             font=("Segoe UI", 9, "bold"),
@@ -1956,7 +1960,7 @@ class ActionDashApp:
         self.export_btn.pack(side="right", padx=(0, 6))
 
         # Nút sao lưu / khôi phục toàn bộ dữ liệu bằng tệp .zip
-        self.backup_btn = tk.Button(
+        self.backup_btn = RoundButton(
             self.header_right,
             text="💾 Sao lưu",
             font=("Segoe UI", 9, "bold"),
@@ -1969,7 +1973,7 @@ class ActionDashApp:
         self.backup_btn.pack(side="right", padx=(0, 6))
 
         # Nút mở cài đặt Lịch & Whitelist Focus Mode
-        self.focus_schedule_btn = tk.Button(
+        self.focus_schedule_btn = RoundButton(
             self.header_right,
             text="📅 Lịch Focus",
             font=("Segoe UI", 9, "bold"),
@@ -1982,7 +1986,7 @@ class ActionDashApp:
         self.focus_schedule_btn.pack(side="right", padx=(0, 6))
 
         # Nút Bật / Tắt nhanh Focus Mode
-        self.focus_toggle_btn = tk.Button(
+        self.focus_toggle_btn = RoundButton(
             self.header_right,
             text="🎯 Focus: TẮT",
             font=("Segoe UI", 9, "bold"),
@@ -2009,7 +2013,7 @@ class ActionDashApp:
         for idx, (title, val, sub) in enumerate(kpi_titles):
             card = tk.Frame(self.kpi_frame, padx=12, pady=9, highlightthickness=1)
             card.grid(row=0, column=idx, sticky="nsew", padx=(0 if idx == 0 else 8, 0))
-            self.kpi_frame.columnconfigure(idx, weight=1)
+            self.kpi_frame.columnconfigure(idx, weight=1, uniform="col")
 
             lbl_t = tk.Label(card, text=title, font=("Segoe UI", 8, "bold"), anchor="w")
             lbl_t.pack(fill="x")
@@ -2032,19 +2036,19 @@ class ActionDashApp:
         self.week_title = tk.Label(self.week_header, text="Tuần này (T2 - CN)", font=("Segoe UI", 10, "bold"))
         self.week_title.pack(side="left")
 
-        self.next_week_btn = tk.Button(
+        self.next_week_btn = RoundButton(
             self.week_header, text="▶", font=("Segoe UI", 8, "bold"), relief="flat", padx=6, pady=2, cursor="hand2",
             command=self.next_week,
         )
         self.next_week_btn.pack(side="right")
 
-        self.today_btn = tk.Button(
+        self.today_btn = RoundButton(
             self.week_header, text="Hôm nay ▾", font=("Segoe UI", 8, "bold"), relief="flat", padx=7, pady=2, cursor="hand2",
             command=self._show_period_menu,
         )
         self.today_btn.pack(side="right", padx=3)
 
-        self.prev_week_btn = tk.Button(
+        self.prev_week_btn = RoundButton(
             self.week_header, text="◀", font=("Segoe UI", 8, "bold"), relief="flat", padx=6, pady=2, cursor="hand2",
             command=self.prev_week,
         )
@@ -2092,13 +2096,13 @@ class ActionDashApp:
         self.mid_btn_bar = tk.Frame(self.mid_box)
         self.mid_btn_bar.pack(fill="x", pady=(2, 2))
 
-        self.mode_radar_btn = tk.Button(
+        self.mode_radar_btn = RoundButton(
             self.mid_btn_bar, text="Theo giờ", font=("Segoe UI", 8, "bold"), relief="flat", padx=8, pady=2, cursor="hand2",
             command=lambda: self.set_mid_chart_mode("radar"),
         )
         self.mode_radar_btn.pack(side="left")
 
-        self.mode_app_btn = tk.Button(
+        self.mode_app_btn = RoundButton(
             self.mid_btn_bar, text="Tuần này", font=("Segoe UI", 8, "bold"), relief="flat", padx=8, pady=2, cursor="hand2",
             command=lambda: self.set_mid_chart_mode("app"),
         )
@@ -2139,25 +2143,25 @@ class ActionDashApp:
         self.donut_btn_bar = tk.Frame(self.donut_box)
         self.donut_btn_bar.pack(fill="x", pady=(2, 2))
 
-        self.donut_scope_all_btn = tk.Button(
+        self.donut_scope_all_btn = RoundButton(
             self.donut_btn_bar, text="Tất cả", font=("Segoe UI", 8, "bold"), relief="flat", padx=7, pady=2, cursor="hand2",
             command=lambda: self.set_donut_scope("all"),
         )
         self.donut_scope_all_btn.pack(side="left")
 
-        self.donut_scope_web_btn = tk.Button(
+        self.donut_scope_web_btn = RoundButton(
             self.donut_btn_bar, text="Trang web", font=("Segoe UI", 8, "bold"), relief="flat", padx=7, pady=2, cursor="hand2",
             command=lambda: self.set_donut_scope("web"),
         )
         self.donut_scope_web_btn.pack(side="left", padx=(3, 0))
 
-        self.donut_week_btn = tk.Button(
+        self.donut_week_btn = RoundButton(
             self.donut_btn_bar, text="Theo tuần", font=("Segoe UI", 8, "bold"), relief="flat", padx=7, pady=2, cursor="hand2",
             command=lambda: self.set_donut_mode("week"),
         )
         self.donut_week_btn.pack(side="right")
 
-        self.donut_day_btn = tk.Button(
+        self.donut_day_btn = RoundButton(
             self.donut_btn_bar, text="Theo ngày", font=("Segoe UI", 8, "bold"), relief="flat", padx=7, pady=2, cursor="hand2",
             command=lambda: self.set_donut_mode("day"),
         )
@@ -2188,7 +2192,7 @@ class ActionDashApp:
         )
         self.table_title.pack(side="left", fill="x", expand=True)
 
-        self.limit_btn = tk.Button(
+        self.limit_btn = RoundButton(
             self.bottom_bar,
             text="⏱ Đặt / Xóa giới hạn",
             font=("Segoe UI", 9, "bold"),
@@ -2200,7 +2204,7 @@ class ActionDashApp:
         )
         self.limit_btn.pack(side="right")
 
-        self.list_week_btn = tk.Button(
+        self.list_week_btn = RoundButton(
             self.bottom_bar,
             text="Theo tuần",
             font=("Segoe UI", 9, "bold"),
@@ -2212,7 +2216,7 @@ class ActionDashApp:
         )
         self.list_week_btn.pack(side="right", padx=(0, 8))
 
-        self.list_day_btn = tk.Button(
+        self.list_day_btn = RoundButton(
             self.bottom_bar,
             text="Theo ngày",
             font=("Segoe UI", 9, "bold"),
@@ -2238,24 +2242,60 @@ class ActionDashApp:
         self.app_canvas.bind("<Button-1>", self._on_app_list_click)
         self.app_canvas.bind("<Motion>", self._on_app_list_hover)
         self.app_canvas.bind("<Leave>", self._on_app_list_leave)
-        self.app_canvas.bind("<Configure>", lambda _e: self._draw_app_list(1.0))
+        self.app_canvas.bind("<Configure>", self._on_app_list_resize)
+
+        for box in (self.week_box, self.mid_box, self.donut_box, self.list_container):
+            round_corners(box, 12)
+        for card in self.cards:
+            round_corners(card[0], 12)
+        round_corners(self.donut_badge, 5)
 
         self._apply_responsive_layout(1260)
 
     def _sync_main_scrollregion(self, _event=None):
         self.main_canvas.configure(scrollregion=self.main_canvas.bbox("all"))
 
-    def _on_main_canvas_resize(self, event):
-        w = max(440, event.width)
-        h = max(480, event.height)
-        self.main_canvas.itemconfigure(self.content_window_id, width=w)
+    def _on_main_canvas_resize(self, _event=None):
+        """Đang kéo cửa sổ thì giữ nguyên nội dung, chỉ sắp xếp lại khi người dùng dừng tay.
 
+        Vẽ lại mọi biểu đồ mất khoảng 0,25 giây; làm việc đó ở từng pixel kéo sẽ gây xé hình.
+        """
         if self._resize_after_id is not None:
-            try:
-                self.root.after_cancel(self._resize_after_id)
-            except Exception:
-                pass
-        self._resize_after_id = self.root.after(45, lambda: self._apply_responsive_layout(w, h))
+            self.root.after_cancel(self._resize_after_id)
+        delay = 120 if is_mouse_button_down() else 1  # Phóng to/thu nhỏ bằng nút thì áp dụng ngay
+        self._resize_after_id = self.root.after(delay, self._relayout_to_window)
+
+    def _relayout_to_window(self):
+        self._resize_after_id = None
+        size = (max(440, self.main_canvas.winfo_width()), max(480, self.main_canvas.winfo_height()))
+        if size == self._laid_out_size:
+            return
+        self._laid_out_size = size
+        if not self._redraw_paused:
+            self._redraw_paused = True
+            set_window_redraw(self.main_scroll_wrap, False)
+            # Chờ một nhịp để các khung con nhận kích thước mới rồi mới vẽ và hiện ra
+            self.root.after(1, self._reveal_after_relayout)
+        self.main_canvas.itemconfigure(self.content_window_id, width=size[0])
+        self._apply_responsive_layout(*size)
+        self.root.update_idletasks()
+
+    def _reveal_after_relayout(self):
+        """Vẽ xong toàn bộ ở kích thước mới rồi mới cho màn hình cập nhật một lần."""
+        try:
+            if self.snapshot and not self._is_animating:
+                self._render_frame(raw_t=1.0, eased_t=1.0)
+            else:
+                self._draw_app_list(1.0)
+            self.root.update_idletasks()
+        finally:
+            self._redraw_paused = False
+            set_window_redraw(self.main_scroll_wrap, True)
+            self.root.update_idletasks()
+
+    def _on_app_list_resize(self, _event=None):
+        if not self._redraw_paused:
+            self._draw_app_list(1.0)
 
     def _layout_header(self, stacked: bool, narrow: bool):
         """Khi không đủ chỗ, hàng nút nằm riêng bên dưới tiêu đề để không nút nào bị cắt."""
@@ -2277,7 +2317,6 @@ class ActionDashApp:
             self.header_left.pack(side="left", fill="x", expand=True)
 
     def _apply_responsive_layout(self, width: int, height: int = 800):
-        self._resize_after_id = None
         if width >= 1140:
             mode = "wide"
         elif width >= 760:
@@ -2295,38 +2334,37 @@ class ActionDashApp:
         self.list_container.configure(height=list_h)
 
         if mode == self._layout_mode:
-            if self.snapshot and not self._is_animating:
-                self._render_frame(raw_t=1.0, eased_t=1.0)
             return
 
         self._layout_mode = mode
 
         # 2. Lưới 4 thẻ KPI: 4x1 (wide), 2x2 (medium), 1x4 (compact)
+        # "uniform" giữ các cột theo tỷ lệ cố định; nếu không, chữ dài ngắn khác nhau sẽ đẩy các thẻ xê dịch và để lại vệt
         for c_idx in range(4):
-            self.kpi_frame.columnconfigure(c_idx, weight=0)
+            self.kpi_frame.columnconfigure(c_idx, weight=0, uniform="")
         for idx, (card, _, _, _) in enumerate(self.cards):
             card.grid_forget()
             if mode == "wide":
                 card.grid(row=0, column=idx, sticky="nsew", padx=(0 if idx == 0 else 8, 0), pady=0)
-                self.kpi_frame.columnconfigure(idx, weight=1)
+                self.kpi_frame.columnconfigure(idx, weight=1, uniform="col")
             elif mode == "medium":
                 r, col = divmod(idx, 2)
                 card.grid(row=r, column=col, sticky="nsew", padx=(0 if col == 0 else 8, 0), pady=(0 if r == 0 else 8, 0))
-                self.kpi_frame.columnconfigure(col, weight=1)
+                self.kpi_frame.columnconfigure(col, weight=1, uniform="col")
             else:
                 card.grid(row=idx, column=0, sticky="nsew", padx=0, pady=(0 if idx == 0 else 6, 0))
-                self.kpi_frame.columnconfigure(0, weight=1)
+                self.kpi_frame.columnconfigure(0, weight=1, uniform="col")
 
         # 3. Lưới 3 biểu đồ: 3 cột (wide), 2 trên + 1 dưới (medium), 1 cột dọc (compact)
         for c_idx in range(3):
-            self.charts_frame.columnconfigure(c_idx, weight=0)
+            self.charts_frame.columnconfigure(c_idx, weight=0, uniform="")
         for box in (self.week_box, self.mid_box, self.donut_box):
             box.grid_forget()
 
         if mode == "wide":
-            self.charts_frame.columnconfigure(0, weight=11)
-            self.charts_frame.columnconfigure(1, weight=10)
-            self.charts_frame.columnconfigure(2, weight=10)
+            self.charts_frame.columnconfigure(0, weight=11, uniform="col")
+            self.charts_frame.columnconfigure(1, weight=10, uniform="col")
+            self.charts_frame.columnconfigure(2, weight=10, uniform="col")
             self.week_box.grid(row=0, column=0, sticky="nsew", padx=(0, 8), pady=0)
             self.mid_box.grid(row=0, column=1, sticky="nsew", padx=(0, 8), pady=0)
             self.donut_box.grid(row=0, column=2, sticky="nsew", padx=0, pady=0)
@@ -2334,8 +2372,8 @@ class ActionDashApp:
             self.fig_mid.set_size_inches(3.6, 2.35, forward=True)
             self.fig_donut.set_size_inches(3.6, 2.35, forward=True)
         elif mode == "medium":
-            self.charts_frame.columnconfigure(0, weight=1)
-            self.charts_frame.columnconfigure(1, weight=1)
+            self.charts_frame.columnconfigure(0, weight=1, uniform="col")
+            self.charts_frame.columnconfigure(1, weight=1, uniform="col")
             self.week_box.grid(row=0, column=0, sticky="nsew", padx=(0, 8), pady=0)
             self.mid_box.grid(row=0, column=1, sticky="nsew", padx=0, pady=0)
             self.donut_box.grid(row=1, column=0, columnspan=2, sticky="nsew", padx=0, pady=(8, 0))
@@ -2343,7 +2381,7 @@ class ActionDashApp:
             self.fig_mid.set_size_inches(4.2, 2.35, forward=True)
             self.fig_donut.set_size_inches(6.2, 2.35, forward=True)
         else:
-            self.charts_frame.columnconfigure(0, weight=1)
+            self.charts_frame.columnconfigure(0, weight=1, uniform="col")
             self.week_box.grid(row=0, column=0, sticky="nsew", padx=0, pady=0)
             self.mid_box.grid(row=1, column=0, sticky="nsew", padx=0, pady=(8, 0))
             self.donut_box.grid(row=2, column=0, sticky="nsew", padx=0, pady=(8, 0))
@@ -2352,8 +2390,6 @@ class ActionDashApp:
             self.fig_donut.set_size_inches(4.6, 2.35, forward=True)
 
         self._update_bottom_header_and_buttons()
-        if self.snapshot and not self._is_animating:
-            self._render_frame(raw_t=1.0, eased_t=1.0)
 
     def _is_descendant_of(self, widget, ancestor) -> bool:
         cur = widget
@@ -2568,6 +2604,7 @@ class ActionDashApp:
         self.list_container.configure(bg=t["card"], highlightbackground=t["border"])
         self.app_canvas.configure(bg=t["card"])
         self._update_bottom_header_and_buttons()
+        refresh_rounded(self.root)
 
     # --- Vẽ toàn bộ khung hình ---
     def _render_frame(self, raw_t: float, eased_t: float, elapsed: float | None = None):
@@ -2644,10 +2681,14 @@ class ActionDashApp:
 
         # 2. Biểu đồ cột Tuần
         if recent_weeks:
-            week_bars = [
-                (off, "Tuần này" if off == 0 else f"{day[8:10]}/{day[5:7]}", sec) for off, day, sec in recent_weeks
-            ]
-            self._draw_weekly_bar_chart(t, week_bars, eased_t, selected=self.week_offset, by_week=True)
+            week_bars, last_month = [], None
+            for off, day, sec in recent_weeks:
+                month = int(day[5:7])
+                # Chỉ ghi tháng khi sang tháng mới để các nhãn không dính nhau
+                label = f"{int(day[8:10])}\n" + (f"thg {month}" if month != last_month else "")
+                last_month = month
+                week_bars.append((off, label, sec))
+            self._draw_weekly_bar_chart(t, week_bars, eased_t, selected=self.week_offset)
         else:
             self._draw_weekly_bar_chart(t, weekly_rows, eased_t, selected=self.selected_date)
 
@@ -2696,67 +2737,86 @@ class ActionDashApp:
             peak_sec = h_map[peak_hour]
             self._draw_hourly_radar_chart(t, h_map, peak_hour, peak_sec, raw_t)
 
-    def _draw_weekly_bar_chart(self, t: dict, weekly_rows: list, eased_t: float, selected, by_week: bool = False):
-        self.ax_week.clear()
-        self.fig_week.patch.set_facecolor(t["card"])
-        self.ax_week.set_facecolor(t["card"])
+    def _draw_clean_bars(self, fig, ax, t: dict, rows: list, selected, color: str, eased_t: float):
+        """Biểu đồ cột tối giản: cột bo tròn, chỉ cột đang chọn hiện số giờ.
 
-        x_pos = list(range(len(weekly_rows)))
-        labels = [r[1] for r in weekly_rows]
-        secs_vals = [r[2] for r in weekly_rows]
-        target_mins = [s / 60.0 for s in secs_vals]
-        cur_mins = [m * eased_t for m in target_mins]
-        bar_colors = [
-            t["accent_active"] if r[0] == selected else t["accent"]
-            for r in weekly_rows
-        ]
+        Bên trái là các mốc giờ, nét đứt là mức sử dụng trung bình của những cột có dữ liệu.
 
-        bars = self.ax_week.bar(x_pos, cur_mins, color=bar_colors, width=0.5)
-        self.ax_week.set_xticks(x_pos)
-        self.ax_week.set_xticklabels(labels)
-        self.ax_week.yaxis.set_major_formatter(FuncFormatter(format_axis_minutes))
-        self.ax_week.tick_params(colors=t["sub_fg"], labelsize=8)
-        if by_week:
-            self.ax_week.tick_params(axis="x", labelsize=7)
-            for tick_lbl in self.ax_week.get_xticklabels():
-                tick_lbl.set(rotation=40, ha="right", rotation_mode="anchor")
-        for tick_lbl, r in zip(self.ax_week.get_xticklabels(), weekly_rows):
-            if r[0] == selected:
-                tick_lbl.set_color(t["accent_active"])
+        rows: [(khóa, nhãn dưới cột, số giây)].
+        """
+        fig.patch.set_facecolor(t["card"])
+        ax.set_facecolor(t["card"])
+        for old_text in list(fig.texts):
+            old_text.remove()
+        bottom, top = (0.17 if any("\n" in r[1] for r in rows) else 0.13), 0.90
+        fig.subplots_adjust(left=0.12, right=0.98, bottom=bottom, top=top)
+
+        secs = [r[2] for r in rows]
+        peak = max(max(secs, default=0), 60)
+        y_max = peak * 1.28  # Chừa chỗ cho dòng số giờ phía trên cột cao nhất
+        ax.set_xlim(-0.5, len(rows) - 0.5)
+        ax.set_ylim(0, y_max)
+        # Chia vạch theo số tròn, tối đa 5 vạch
+        steps = (10, 20, 30, 60, 120, 180, 300, 600, 1200, 2400)
+        step = next((m * 60 for m in steps if peak / (m * 60) <= 5), 2400 * 60)
+        ticks = range(0, int(peak * 1.1) + 1, step)
+        ax.set_yticks(ticks)
+        ax.set_yticklabels([format_axis_time(v) for v in ticks])
+        ax.tick_params(axis="y", colors=t["sub_fg"], labelsize=8, length=0, pad=4)
+        ax.set_xticks(range(len(rows)))
+        ax.set_xticklabels([r[1] for r in rows])
+        ax.tick_params(axis="x", colors=t["sub_fg"], labelsize=7.5, length=3, pad=4)
+        for side in ("top", "right", "left"):
+            ax.spines[side].set_visible(False)
+        ax.spines["bottom"].set_color(t["border"])
+
+        used = [s for s in secs if s > 0]
+        if len(used) > 1:
+            average = sum(used) / len(used)
+            ax.axhline(average, color=t["fg"], linewidth=1.0, alpha=0.6, dashes=(6, 5), zorder=1)
+            fig.text(
+                0.98, 0.98, f"- - -  Trung bình: {format_vn_natural(int(average))}",
+                ha="right", va="top", color=t["sub_fg"], fontsize=8,
+            )
+
+        # Quy đổi điểm ảnh sang đơn vị trục để góc cột bo tròn đều dù trục ngang và dọc khác tỷ lệ
+        fig_w, fig_h = fig.get_size_inches()
+        x_per_pt = len(rows) / (fig_w * 72 * (0.98 - 0.12))
+        y_per_pt = y_max / (fig_h * 72 * (top - bottom))
+        bar_w = 9.0 * x_per_pt
+        aspect = y_per_pt / x_per_pt
+        min_height = peak * 0.04  # Có dùng dù chỉ 1 phút vẫn thấy một vạch nhỏ; không dùng thì để trống
+        for x, (key, _label, sec) in enumerate(rows):
+            if sec <= 0:
+                continue
+            is_selected = key == selected
+            height = max(sec * eased_t, min_height)
+            radius = min(bar_w / 2, height / aspect / 2)
+            ax.add_patch(FancyBboxPatch(
+                (x - bar_w / 2, 0), bar_w, height, boxstyle=f"round,pad=0,rounding_size={radius}",
+                mutation_aspect=aspect, facecolor=color, linewidth=0, alpha=1.0 if is_selected else 0.42, zorder=2,
+            ))
+            if is_selected:
+                # Giữ dòng số giờ trong khung và nằm trên mọi cột mà nó đi ngang qua
+                label = ax.text(
+                    0, 0, format_vn_natural(sec), ha="center", va="bottom",
+                    color=color, fontsize=10.5, fontweight="bold", zorder=3,
+                    bbox={"facecolor": t["card"], "edgecolor": "none", "pad": 1.5},
+                )
+                axis_px = fig.get_size_inches()[0] * fig.dpi * (0.98 - 0.12)
+                half = label.get_window_extent(fig.canvas.get_renderer()).width / axis_px * len(rows) / 2
+                center = min(max(x, half - 0.5), len(rows) - 0.5 - half)
+                covered = [r[2] for i, r in enumerate(rows) if abs(i - center) < half + 0.25]
+                label.set_position((center, max(max(covered + [sec]) * eased_t, min_height) + y_max * 0.035))
+                label.set_text(format_vn_natural(int(round(sec * eased_t))))
+        for tick_lbl, row in zip(ax.get_xticklabels(), rows):
+            if row[0] == selected:
+                tick_lbl.set_color(t["fg"])
                 tick_lbl.set_fontweight("bold")
 
-        for spine in ("top", "right"):
-            self.ax_week.spines[spine].set_visible(False)
-        for spine in ("bottom", "left"):
-            self.ax_week.spines[spine].set_color(t["border"])
-
-        max_m = max(target_mins) if target_mins else 0
-        self.ax_week.set_ylim(0, max(max_m * (1.32 if by_week else 1.24), 10))
-        if by_week and max_m >= 120:
-            # Tổng cả tuần thường hàng chục giờ: chia vạch theo giờ chẵn cho dễ đọc
-            step_h = next((s for s in (1, 2, 5, 10, 20, 40) if max_m / 60 / s <= 5), 40)
-            self.ax_week.yaxis.set_major_locator(MultipleLocator(step_h * 60))
-        for bar, sec_v, c_min in zip(bars, secs_vals, cur_mins):
-            if sec_v > 0:
-                anim_sec = int(round(sec_v * eased_t))
-                lbl_str = "0.0h" if eased_t < 0.05 else format_bar_label(anim_sec)
-                if by_week:
-                    lbl_str = lbl_str.replace(" ", "\n")  # "41g 20p" quá rộng, dễ đè lên cột bên cạnh
-                if lbl_str:
-                    self.ax_week.text(
-                        bar.get_x() + bar.get_width() / 2,
-                        c_min + max(max_m * 0.03, 0.3),
-                        lbl_str,
-                        ha="center",
-                        va="bottom",
-                        color=t["fg"],
-                        fontsize=6.5 if by_week else 7.5,
-                        fontweight="bold",
-                    )
-        try:
-            self.fig_week.tight_layout()
-        except Exception:
-            pass
+    def _draw_weekly_bar_chart(self, t: dict, rows: list, eased_t: float, selected):
+        self.ax_week.clear()
+        self._draw_clean_bars(self.fig_week, self.ax_week, t, rows, selected, t["accent"], eased_t)
         self.canvas_week.draw_idle()
 
     def _draw_hourly_radar_chart(self, t: dict, hourly_map: dict, peak_hour: int, peak_sec: int, raw_t: float):
@@ -2869,51 +2929,8 @@ class ActionDashApp:
         self.mid_sub_hour_lbl.config(text=f"  •  {format_vn_natural(int(total_app_week * eased_t))}", fg=t["fg"])
 
         self.fig_mid.clear()
-        self.fig_mid.patch.set_facecolor(t["card"])
-        ax = self.fig_mid.add_subplot(111)
-        self.ax_mid = ax
-        ax.set_facecolor(t["card"])
-
-        x_pos = list(range(len(app_rows)))
-        labels = [r[1] for r in app_rows]
-        secs_vals = [r[2] for r in app_rows]
-        target_mins = [s / 60.0 for s in secs_vals]
-        cur_mins = [m * eased_t for m in target_mins]
-        colors = [
-            t["accent_active"] if r[0] == self.selected_date else t["accent3"]
-            for r in app_rows
-        ]
-
-        bars = ax.bar(x_pos, cur_mins, color=colors, width=0.5)
-        ax.set_xticks(x_pos)
-        ax.set_xticklabels(labels)
-        ax.yaxis.set_major_formatter(FuncFormatter(format_axis_minutes))
-        ax.tick_params(colors=t["sub_fg"], labelsize=7.5)
-        for spine in ("top", "right"):
-            ax.spines[spine].set_visible(False)
-        for spine in ("bottom", "left"):
-            ax.spines[spine].set_color(t["border"])
-
-        max_m = max(target_mins) if target_mins else 0
-        ax.set_ylim(0, max(max_m * 1.24, 5))
-        for bar, sec_v, c_min in zip(bars, secs_vals, cur_mins):
-            if sec_v > 0:
-                lbl_str = "0.0h" if eased_t < 0.05 else format_bar_label(int(round(sec_v * eased_t)))
-                if lbl_str:
-                    ax.text(
-                        bar.get_x() + bar.get_width() / 2,
-                        c_min + max(max_m * 0.03, 0.2),
-                        lbl_str,
-                        ha="center",
-                        va="bottom",
-                        color=t["fg"],
-                        fontsize=7,
-                        fontweight="bold",
-                    )
-        try:
-            self.fig_mid.tight_layout(pad=0.5)
-        except Exception:
-            pass
+        self.ax_mid = self.fig_mid.add_subplot(111)
+        self._draw_clean_bars(self.fig_mid, self.ax_mid, t, app_rows, self.selected_date, t["accent3"], eased_t)
         self.canvas_mid.draw_idle()
 
     def _draw_app_donut_chart(
@@ -3161,9 +3178,9 @@ class ActionDashApp:
             self.list_hitboxes.append((y0, y1, "app", idx))
 
             if is_selected:
-                c.create_rectangle(4, y0 + 2, w - 4, y1 - 2, fill=t["row_sel"], outline=t["accent"], width=1)
+                canvas_round_rect(c, 4, y0 + 2, w - 4, y1 - 2, 10, fill=t["row_sel"], outline=t["accent"], width=1)
             elif is_hovered:
-                c.create_rectangle(4, y0 + 2, w - 4, y1 - 2, fill=t["row_hover"], outline="")
+                canvas_round_rect(c, 4, y0 + 2, w - 4, y1 - 2, 10, fill=t["row_hover"], outline="")
 
             if sub_items:
                 chevron = "▾" if is_expanded else "▸"
@@ -3220,7 +3237,7 @@ class ActionDashApp:
             bar_x1 = max(bar_x0 + 60, w - 125)
             bar_y0 = y0 + 36
             bar_y1 = bar_y0 + 5
-            c.create_rectangle(bar_x0, bar_y0, bar_x1, bar_y1, fill=t["pill"], outline="")
+            canvas_round_rect(c, bar_x0, bar_y0, bar_x1, bar_y1, 3, fill=t["pill"], outline="")
 
             fill_ratio = min(1.0, max(0.0, share_val / 100.0))
             if fill_ratio > 0:
@@ -3228,11 +3245,13 @@ class ActionDashApp:
                 brand_col, brand_edge = resolve_visual_brand(raw_name, category, t, is_light)
                 bar_col = t["danger"] if is_over_limit else brand_col
                 has_bar_edge = (brand_edge != t["card"]) and not is_over_limit
-                c.create_rectangle(
+                canvas_round_rect(
+                    c,
                     bar_x0,
                     bar_y0,
                     bar_x0 + fill_w,
                     bar_y1,
+                    3,
                     fill=bar_col,
                     outline=brand_edge if has_bar_edge else "",
                     width=1 if has_bar_edge else 0,
@@ -3246,8 +3265,8 @@ class ActionDashApp:
                 group_top = cur_y + 2
                 group_bottom = cur_y + len(sub_items) * sub_row_h + 4
 
-                c.create_rectangle(
-                    52, group_top, w - 10, group_bottom,
+                canvas_round_rect(
+                    c, 52, group_top, w - 10, group_bottom, 10,
                     fill=t["sub_card"], outline=t["border"], width=1
                 )
 
@@ -3258,8 +3277,8 @@ class ActionDashApp:
 
                     is_sub_hover = self.hovered_target == ("sub", idx, s_idx)
                     if is_sub_hover:
-                        c.create_rectangle(
-                            54, sy0 + 1, w - 12, sy1 - 1,
+                        canvas_round_rect(
+                            c, 54, sy0 + 1, w - 12, sy1 - 1, 8,
                             fill=t["row_hover"], outline=""
                         )
 
@@ -3321,16 +3340,18 @@ class ActionDashApp:
                     sbar_x1 = max(sbar_x0 + 60, w - 125)
                     sbar_y0 = sy0 + 29
                     sbar_y1 = sbar_y0 + 4
-                    c.create_rectangle(sbar_x0, sbar_y0, sbar_x1, sbar_y1, fill=t["pill"], outline="")
+                    canvas_round_rect(c, sbar_x0, sbar_y0, sbar_x1, sbar_y1, 2, fill=t["pill"], outline="")
 
                     s_ratio = min(1.0, max(0.0, sub_pct / 100.0))
                     if s_ratio > 0:
                         s_fill_w = max(3.0, (sbar_x1 - sbar_x0) * s_ratio)
-                        c.create_rectangle(
+                        canvas_round_rect(
+                            c,
                             sbar_x0,
                             sbar_y0,
                             sbar_x0 + s_fill_w,
                             sbar_y1,
+                            2,
                             fill=badge_col,
                             outline=badge_edge if badge_edge != t["card"] else "",
                             width=1 if badge_edge != t["card"] else 0,
@@ -3469,7 +3490,7 @@ class ActionDashApp:
             except Exception:
                 pass
 
-        ok_btn = tk.Button(
+        ok_btn = RoundButton(
             wrap,
             text="Đã hiểu (6s)",
             font=("Segoe UI", 10, "bold"),

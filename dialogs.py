@@ -3,6 +3,8 @@ import ctypes
 import tkinter as tk
 from tkinter import ttk
 
+from rounded import RoundButton, round_corners, round_window
+
 _colors = {
     "bg": "#1E1F22", "card": "#2B2D31", "pill": "#383A40", "fg": "#F2F3F5",
     "sub_fg": "#949BA4", "accent": "#58A6FF", "danger": "#FF4D6D", "border": "#3A3D44",
@@ -30,20 +32,21 @@ def style_titlebar(win):
         pass
 
 
-def style_scrollbars(*bars):
+def style_scrollbars(*bars, prefix: str = "App", colors: dict | None = None):
     """Thanh cuộn mặc định của Windows luôn trắng; mượn kiểu 'clam' để tô được màu."""
     style = ttk.Style(bars[0])
-    name = "App.Vertical.TScrollbar"
+    name = f"{prefix}.Vertical.TScrollbar"
+    colors = colors or _colors
     if "App.Vertical.Scrollbar.trough" not in style.element_names():
         style.element_create("App.Vertical.Scrollbar.trough", "from", "clam")
         style.element_create("App.Vertical.Scrollbar.thumb", "from", "clam")
-        style.layout(name, [("App.Vertical.Scrollbar.trough", {
-            "sticky": "ns",
-            "children": [("App.Vertical.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})],
-        })])
-    bg, thumb = _colors["bg"], _colors["pill"]
+    style.layout(name, [("App.Vertical.Scrollbar.trough", {
+        "sticky": "ns",
+        "children": [("App.Vertical.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})],
+    })])
+    bg, thumb = colors["bg"], colors["pill"]
     style.configure(name, troughcolor=bg, background=thumb, bordercolor=bg, lightcolor=thumb, darkcolor=thumb, gripcount=0)
-    style.map(name, background=[("disabled", bg), ("active", _colors["border"])])
+    style.map(name, background=[("disabled", bg), ("active", colors["border"])])
     for bar in bars:
         bar.configure(style=name)
 
@@ -51,7 +54,7 @@ def style_scrollbars(*bars):
 def _button(parent, text: str, command, primary: bool = False, color: str | None = None):
     bg = (color or "#2563EB") if primary else _colors["pill"]
     fg = "#FFFFFF" if primary else _colors["fg"]
-    return tk.Button(
+    return RoundButton(
         parent, text=text, command=command, font=("Segoe UI", 10, "bold" if primary else "normal"),
         bg=bg, fg=fg, activebackground=_colors["border"], activeforeground=_colors["fg"],
         relief="flat", bd=0, padx=18, pady=6, cursor="hand2",
@@ -97,6 +100,7 @@ def _run_dialog(title, message, buttons, parent=None, icon="ℹ", icon_color=Non
             insertbackground=_colors["fg"], relief="flat",
         )
         field.pack(fill="x", ipady=5, pady=(12, 0))
+        round_corners(field, 6)
         err_lbl = tk.Label(right, text="", font=("Segoe UI", 9), bg=_colors["bg"], fg=_colors["danger"], anchor="w")
         err_lbl.pack(fill="x")
 
@@ -197,6 +201,7 @@ def popup_menu(button, items: list[tuple[str, object]]):
     w, h = max(menu.winfo_reqwidth(), button.winfo_width()), menu.winfo_reqheight()
     x = min(button.winfo_rootx(), button.winfo_toplevel().winfo_rootx() + button.winfo_toplevel().winfo_width() - w)
     menu.geometry(f"{w}x{h}+{x}+{button.winfo_rooty() + button.winfo_height() + 2}")
+    round_window(menu)
     menu.deiconify()
     menu.bind("<Escape>", lambda _e: menu.destroy())
     menu.bind("<FocusOut>", lambda _e: menu.destroy())
