@@ -5,13 +5,15 @@ import os
 import re
 import sqlite3
 import sys
-from tkinter import filedialog, messagebox
+from tkinter import filedialog
 
 import openpyxl
 from openpyxl.drawing.image import Image as XLImage
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from PIL import Image as PILImage, ImageDraw
+
+import dialogs
 
 try:
     from focus_mode import (
@@ -865,14 +867,14 @@ def prompt_export_excel(parent_root, db):
         return
     try:
         saved_path = export_usage_report_excel(db, file_path)
-        if messagebox.askyesno(
+        if dialogs.askyesno(
             "Xuất báo cáo thành công",
             f"Đã xuất báo cáo Excel tại:\n{saved_path}\n\nBạn có muốn mở tệp ngay bây giờ không?",
             parent=parent_root,
         ):
             os.startfile(saved_path)
     except Exception as exc:
-        messagebox.showerror(
+        dialogs.showerror(
             "Lỗi xuất báo cáo",
             f"Không thể tạo tệp Excel:\n{exc}",
             parent=parent_root,

@@ -5,6 +5,7 @@
 ## Tính năng
 
 - **Thống kê theo ngày và theo tuần** cho từng ứng dụng và trang web, kèm biểu đồ theo giờ.
+- **Biểu đồ 7 tuần gần nhất:** bấm nút **Hôm nay ▾** và chọn **Tuần này**, mỗi cột là tổng thời gian của một tuần.
 - **Giới hạn thời gian mỗi ngày** cho ứng dụng hoặc trang web. Khi hết giờ, app cảnh báo và yêu cầu đóng.
 - **Focus Mode:** đặt lịch tập trung, chỉ cho phép ứng dụng và trang web trong danh sách trắng.
 - **Pomodoro** đồng bộ với Focus Mode, có đồng hồ nổi.
@@ -27,6 +28,10 @@ python -m venv .venv
 ## Đóng gói thành .exe
 
 Chạy `Build_App.bat`. Kết quả nằm ở `dist\ActionDashPC\ActionDashPC.exe`. Dữ liệu cũ trong thư mục đó được giữ lại.
+
+## Tạo bản để chia sẻ
+
+Chạy `Dong_Goi_Release.bat` và nhập số phiên bản. Tệp `release\ActionDashPC_v<phiên bản>_Win64.zip` không chứa dữ liệu cá nhân, có thể đăng lên GitHub Releases hoặc gửi cho người khác.
 
 ## Chuyển dữ liệu sang máy khác
 
@@ -68,5 +73,6 @@ Khi khôi phục:
 | `focus_mode.py` | Focus Mode và Pomodoro |
 | `report_exporter.py` | Báo cáo Excel |
 | `backup_transfer.py` | Sao lưu và khôi phục `.zip` |
+| `dialogs.py` | Hộp thoại và menu theo màu giao diện |
 | `brand_colors.py` | Màu theo thương hiệu |
 | `fix_old_data.py` | Công cụ gộp tên trang web trong dữ liệu cũ |

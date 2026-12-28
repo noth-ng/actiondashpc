@@ -489,6 +489,26 @@ class UsageDatabase:
 
         return weekly_rows, monday, sunday
 
+    def get_recent_weeks_summary(self, week_offset: int = 0, count: int = 7) -> list[tuple[int, str, int]]:
+        """Tổng thời gian của từng tuần, tuần cũ trước: (độ lệch tuần, ngày thứ Hai, số giây).
+
+        Chia thành từng trang 'count' tuần tính từ tuần này; trả về trang có chứa week_offset.
+        """
+        newest = -((-week_offset) // count) * count
+        today = datetime.now().date()
+        this_monday = today - timedelta(days=today.weekday())
+        offsets = range(newest - count + 1, newest + 1)
+        mondays = [this_monday + timedelta(weeks=o) for o in offsets]
+        with self._lock:
+            by_date = dict(self.conn.execute(
+                "SELECT date, SUM(seconds) FROM daily_usage WHERE date BETWEEN ? AND ? GROUP BY date",
+                (mondays[0].isoformat(), (mondays[-1] + timedelta(days=6)).isoformat()),
+            ).fetchall())
+        return [
+            (o, m.isoformat(), sum(int(by_date.get((m + timedelta(days=i)).isoformat()) or 0) for i in range(7)))
+            for o, m in zip(offsets, mondays)
+        ]
+
     def get_app_weekly_usage(self, exe_name: str, week_offset: int = 0) -> list[tuple]:
         today = datetime.now().date()
         monday = today - timedelta(days=today.weekday()) + timedelta(weeks=week_offset)

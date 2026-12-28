@@ -9,7 +9,6 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox
 import urllib.parse
 import urllib.request
 import uuid
@@ -22,6 +21,8 @@ except Exception:
     winsound = None
 
 from PIL import Image, ImageDraw, ImageTk
+
+import dialogs
 
 try:
     import psutil
@@ -1252,6 +1253,7 @@ class _ScheduleEditDialog(tk.Toplevel):
         sh = self.winfo_screenheight()
         self.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
         self.minsize(w, h)
+        dialogs.style_titlebar(self)
         name_entry.focus_set()
 
     def _save(self):
@@ -1261,21 +1263,21 @@ class _ScheduleEditDialog(tk.Toplevel):
         days = [i for i, v in enumerate(self.day_vars) if v.get()]
 
         if _parse_hhmm(start) is None or _parse_hhmm(end) is None:
-            messagebox.showerror(
+            dialogs.showerror(
                 "Sai định dạng giờ",
                 "Vui lòng nhập giờ theo định dạng HH:MM (ví dụ: 08:00 hoặc 23:00).",
                 parent=self,
             )
             return
         if _parse_hhmm(start) == _parse_hhmm(end):
-            messagebox.showerror(
+            dialogs.showerror(
                 "Khung giờ không hợp lệ",
                 "Giờ bắt đầu và giờ kết thúc không được trùng nhau.",
                 parent=self,
             )
             return
         if not days:
-            messagebox.showerror(
+            dialogs.showerror(
                 "Thiếu ngày áp dụng",
                 "Vui lòng chọn ít nhất 1 ngày trong tuần.",
                 parent=self,
@@ -1456,6 +1458,7 @@ class FocusModeWindow(tk.Toplevel):
         self.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
         self.minsize(900, 630)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        dialogs.style_titlebar(self)
 
     def _on_close(self):
         self.focus_manager.remove_pomo_listener(self._refresh_pomodoro_ui)
@@ -1709,7 +1712,7 @@ class FocusModeWindow(tk.Toplevel):
             self.focus_manager.update_pomo_durations(f_m, s_m, l_m)
             self._refresh_pomodoro_ui()
         except ValueError:
-            messagebox.showerror("Sai giá trị", "Số phút Pomodoro phải là số nguyên hợp lệ.", parent=self)
+            dialogs.showerror("Sai giá trị", "Số phút Pomodoro phải là số nguyên hợp lệ.", parent=self)
 
     def _on_pomo_start_pause(self):
         if self.focus_manager.pomo_running:
@@ -1942,30 +1945,13 @@ class FocusModeWindow(tk.Toplevel):
         _ScheduleEditDialog(self, "Chỉnh sửa lịch tập trung", initial=sched, on_submit=_on_updated)
 
     def _show_schedule_menu(self, widget, sched: dict):
-        menu = tk.Menu(
-            self,
-            tearoff=0,
-            bg="#1E293B",
-            fg="#F8FAFC",
-            activebackground="#2563EB",
-            activeforeground="#FFFFFF",
-            font=("Segoe UI", 10),
-        )
-        menu.add_command(
-            label="✏️ Chỉnh sửa lịch",
-            command=lambda s=sched: self._open_edit_schedule(s),
-        )
-        menu.add_separator()
-        menu.add_command(
-            label="🗑️ Xóa lịch",
-            command=lambda s=sched: self._confirm_delete_schedule(s),
-        )
-        x = widget.winfo_rootx()
-        y = widget.winfo_rooty() + widget.winfo_height()
-        menu.tk_popup(x, y)
+        dialogs.popup_menu(widget, [
+            ("✏️ Chỉnh sửa lịch", lambda: self._open_edit_schedule(sched)),
+            ("🗑️ Xóa lịch", lambda: self._confirm_delete_schedule(sched)),
+        ])
 
     def _confirm_delete_schedule(self, sched: dict):
-        if messagebox.askyesno(
+        if dialogs.askyesno(
             "Xóa lịch tập trung",
             f"Bạn có chắc muốn xóa lịch '{sched.get('name', '')}' ({sched.get('start')} - {sched.get('end')}) không?",
             parent=self,

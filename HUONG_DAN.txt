@@ -1,0 +1,15 @@
+﻿HƯỚNG DẪN SỬ DỤNG ACTIONDASH PC
+
+1. Giải nén toàn bộ thư mục ActionDashPC ra Desktop, Documents hoặc ổ D.
+   Không để trong C:\Program Files vì app cần quyền ghi dữ liệu vào thư mục của nó.
+2. Mở ActionDashPC.exe. Nếu Windows SmartScreen cảnh báo, bấm More info > Run anyway
+   (app chưa có chữ ký số nên Windows chưa nhận ra).
+3. Muốn app tự chạy cùng Windows: bấm nút "Cùng Win" trong app để chuyển sang BẬT.
+4. Bấm dấu X chỉ ẩn app xuống khay hệ thống. Muốn tắt hẳn: chuột phải vào biểu tượng
+   ở khay > Thoát hẳn.
+
+CHUYỂN DỮ LIỆU TỪ MÁY CŨ
+- Máy cũ: bấm Sao lưu > Sao lưu toàn bộ ra tệp .zip
+- Máy mới: bấm Sao lưu > Khôi phục từ tệp .zip
+
+Dữ liệu sử dụng được lưu trên máy của bạn, trong tệp usage_log.db cạnh ActionDashPC.exe.

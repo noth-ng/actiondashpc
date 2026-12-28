@@ -1,0 +1,204 @@
+"""Hộp thoại và menu cùng màu với giao diện (thay cho loại nền trắng mặc định của Windows)."""
+import ctypes
+import tkinter as tk
+from tkinter import ttk
+
+_colors = {
+    "bg": "#1E1F22", "card": "#2B2D31", "pill": "#383A40", "fg": "#F2F3F5",
+    "sub_fg": "#949BA4", "accent": "#58A6FF", "danger": "#FF4D6D", "border": "#3A3D44",
+}
+_dark = True
+
+
+def set_theme(colors: dict, dark: bool):
+    global _dark
+    _dark = dark
+    for key in _colors:
+        _colors[key] = colors[key]
+
+
+def style_titlebar(win):
+    """Đổi thanh tiêu đề cửa sổ sang tối/sáng (Windows 10 2004 trở lên, bản cũ hơn bỏ qua)."""
+    try:
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(ctypes.c_void_p(win.winfo_id()))
+        value = ctypes.c_int(1 if _dark else 0)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            ctypes.c_void_p(hwnd), 20, ctypes.byref(value), ctypes.sizeof(value)
+        )
+    except Exception:
+        pass
+
+
+def style_scrollbars(*bars):
+    """Thanh cuộn mặc định của Windows luôn trắng; mượn kiểu 'clam' để tô được màu."""
+    style = ttk.Style(bars[0])
+    name = "App.Vertical.TScrollbar"
+    if "App.Vertical.Scrollbar.trough" not in style.element_names():
+        style.element_create("App.Vertical.Scrollbar.trough", "from", "clam")
+        style.element_create("App.Vertical.Scrollbar.thumb", "from", "clam")
+        style.layout(name, [("App.Vertical.Scrollbar.trough", {
+            "sticky": "ns",
+            "children": [("App.Vertical.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})],
+        })])
+    bg, thumb = _colors["bg"], _colors["pill"]
+    style.configure(name, troughcolor=bg, background=thumb, bordercolor=bg, lightcolor=thumb, darkcolor=thumb, gripcount=0)
+    style.map(name, background=[("disabled", bg), ("active", _colors["border"])])
+    for bar in bars:
+        bar.configure(style=name)
+
+
+def _button(parent, text: str, command, primary: bool = False, color: str | None = None):
+    bg = (color or "#2563EB") if primary else _colors["pill"]
+    fg = "#FFFFFF" if primary else _colors["fg"]
+    return tk.Button(
+        parent, text=text, command=command, font=("Segoe UI", 10, "bold" if primary else "normal"),
+        bg=bg, fg=fg, activebackground=_colors["border"], activeforeground=_colors["fg"],
+        relief="flat", bd=0, padx=18, pady=6, cursor="hand2",
+    )
+
+
+def _run_dialog(title, message, buttons, parent=None, icon="ℹ", icon_color=None, entry=None):
+    """Hiện hộp thoại và chờ. buttons: [(chữ, giá trị, là nút chính)]; giá trị cuối dùng khi hủy."""
+    parent = parent or tk._default_root
+    owner = parent.winfo_toplevel()
+    visible = bool(owner.winfo_viewable())
+    prev_grab = owner.grab_current()
+    cancel_value = buttons[-1][1]
+    result = [cancel_value]
+
+    win = tk.Toplevel(owner)
+    win.withdraw()
+    win.title(title)
+    win.configure(bg=_colors["bg"])
+    win.resizable(False, False)
+    if visible:
+        win.transient(owner)
+    else:
+        win.attributes("-topmost", True)  # App đang ẩn ở khay: vẫn phải nhìn thấy hộp thoại
+
+    body = tk.Frame(win, bg=_colors["bg"], padx=20, pady=18)
+    body.pack(fill="both", expand=True)
+    tk.Label(
+        body, text=icon, font=("Segoe UI Symbol", 20), bg=_colors["bg"], fg=icon_color or _colors["accent"]
+    ).pack(side="left", anchor="n", padx=(0, 14))
+    right = tk.Frame(body, bg=_colors["bg"])
+    right.pack(side="left", fill="both", expand=True)
+    tk.Label(
+        right, text=message, font=("Segoe UI", 10), bg=_colors["bg"], fg=_colors["fg"],
+        justify="left", anchor="w", wraplength=440,
+    ).pack(fill="x")
+
+    var = err_lbl = field = None
+    if entry is not None:
+        var = tk.StringVar(win)
+        field = tk.Entry(
+            right, textvariable=var, font=("Segoe UI", 11), bg=_colors["pill"], fg=_colors["fg"],
+            insertbackground=_colors["fg"], relief="flat",
+        )
+        field.pack(fill="x", ipady=5, pady=(12, 0))
+        err_lbl = tk.Label(right, text="", font=("Segoe UI", 9), bg=_colors["bg"], fg=_colors["danger"], anchor="w")
+        err_lbl.pack(fill="x")
+
+    def close(value):
+        if entry is not None and value is not cancel_value:
+            value, err = entry(var.get())
+            if err:
+                err_lbl.config(text=err)
+                return
+        result[0] = value
+        win.destroy()
+
+    bar = tk.Frame(win, bg=_colors["card"], padx=16, pady=10)
+    bar.pack(fill="x", side="bottom")
+    primary_btn = None
+    for text, value, primary in reversed(buttons):
+        color = _colors["danger"] if icon == "✖" else None
+        btn = _button(bar, text, lambda v=value: close(v), primary, color)
+        btn.pack(side="right", padx=(8, 0))
+        if primary:
+            primary_btn = btn
+
+    primary_value = next(v for _, v, p in buttons if p)
+    win.bind("<Return>", lambda _e: close(primary_value))
+    win.bind("<Escape>", lambda _e: close(cancel_value))
+    win.protocol("WM_DELETE_WINDOW", lambda: close(cancel_value))
+
+    win.update_idletasks()
+    w, h = max(360, win.winfo_reqwidth()), win.winfo_reqheight()
+    if visible:
+        x = owner.winfo_rootx() + (owner.winfo_width() - w) // 2
+        y = owner.winfo_rooty() + (owner.winfo_height() - h) // 3
+    else:
+        x, y = (win.winfo_screenwidth() - w) // 2, (win.winfo_screenheight() - h) // 2
+    win.geometry(f"{w}x{h}+{max(0, x)}+{max(0, y)}")
+    style_titlebar(win)
+    win.deiconify()
+    win.lift()
+    win.grab_set()
+    (field or primary_btn).focus_force()
+    win.wait_window()
+    try:
+        if prev_grab is not None and prev_grab.winfo_exists():
+            prev_grab.grab_set()
+    except (tk.TclError, AttributeError):
+        pass
+    return result[0]
+
+
+def showinfo(title, message, parent=None):
+    _run_dialog(title, message, [("OK", True, True)], parent)
+
+
+def showerror(title, message, parent=None):
+    _run_dialog(title, message, [("Đóng", True, True)], parent, icon="✖", icon_color=_colors["danger"])
+
+
+def askyesno(title, message, parent=None) -> bool:
+    return _run_dialog(title, message, [("Có", True, True), ("Không", False, False)], parent, icon="?")
+
+
+def askinteger(title, prompt, minvalue: int, maxvalue: int, parent=None) -> int | None:
+    def check(text):
+        try:
+            number = int(text.strip())
+        except ValueError:
+            return None, "Vui lòng nhập một số nguyên."
+        if not minvalue <= number <= maxvalue:
+            return None, f"Vui lòng nhập số từ {minvalue} đến {maxvalue}."
+        return number, ""
+
+    return _run_dialog(title, prompt, [("Lưu", True, True), ("Hủy", None, False)], parent, icon="⏱", entry=check)
+
+
+def popup_menu(button, items: list[tuple[str, object]]):
+    """Menu thả xuống dưới một nút. items: [(chữ, hàm gọi khi chọn)]."""
+    menu = tk.Toplevel(button)
+    menu.withdraw()
+    menu.overrideredirect(True)
+    menu.attributes("-topmost", True)
+    menu.configure(bg=_colors["card"], highlightbackground=_colors["border"], highlightthickness=1)
+
+    def choose(command):
+        menu.destroy()
+        button.after(1, command)
+
+    for text, command in items:
+        row = tk.Label(
+            menu, text=text, font=("Segoe UI", 10), bg=_colors["card"], fg=_colors["fg"],
+            anchor="w", padx=14, pady=7, cursor="hand2",
+        )
+        row.pack(fill="x")
+        row.bind("<Enter>", lambda _e, r=row: r.configure(bg=_colors["pill"]))
+        row.bind("<Leave>", lambda _e, r=row: r.configure(bg=_colors["card"]))
+        row.bind("<Button-1>", lambda _e, c=command: choose(c))
+
+    menu.update_idletasks()
+    w, h = max(menu.winfo_reqwidth(), button.winfo_width()), menu.winfo_reqheight()
+    x = min(button.winfo_rootx(), button.winfo_toplevel().winfo_rootx() + button.winfo_toplevel().winfo_width() - w)
+    menu.geometry(f"{w}x{h}+{x}+{button.winfo_rooty() + button.winfo_height() + 2}")
+    menu.deiconify()
+    menu.bind("<Escape>", lambda _e: menu.destroy())
+    menu.bind("<FocusOut>", lambda _e: menu.destroy())
+    menu.focus_force()
+    return menu
