@@ -1,0 +1,20 @@
+# Moi truong Python va ket qua dong goi
+.venv/
+__pycache__/
+build/
+dist/
+ActionDashPC_Share/
+*.zip
+
+# Du lieu ca nhan: lich su su dung may, cau hinh, bao cao, nhat ky
+*.db
+*.db-*
+*.db.bak*
+*.xlsx
+*.log
+crash_log.txt
+focus_config.json
+favicons/
+
+# Ban sao code cu
+backup_code_*/
