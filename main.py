@@ -742,6 +742,8 @@ class ActionDashApp:
         self.tray_icon = None
         self._layout_mode = None  # "wide" | "medium" | "compact"
         self._resize_after_id = None
+        self._week_chart_state = None   # Nội dung biểu đồ tuần đang hiện, để không vẽ lại khi không đổi
+        self._mid_bars_shown = None     # (ứng dụng, tuần) đã chạy xong hiệu ứng ở biểu đồ giữa
         self._laid_out_size = None      # Kích thước cửa sổ đã sắp xếp nội dung gần nhất
         self._redraw_paused = False     # Đang tạm ngừng cập nhật màn hình để sắp xếp lại
         self._header_layout = (None, False)  # (nút nằm dòng riêng, cửa sổ hẹp)
@@ -1145,6 +1147,7 @@ class ActionDashApp:
 
         try:
             self.app_canvas.delete("all")
+            self._week_chart_state = None
             self.ax_week.clear()
             self.ax_mid.clear()
             self.ax_donut.clear()
@@ -1397,7 +1400,6 @@ class ActionDashApp:
         t = THEMES[self.theme_name]
         self.cards[0][2].config(text="0.0h")
         self.cards[0][3].config(text="Đang đọc dữ liệu lịch sử...")
-        self.cards[1][2].config(text="0.0h")
         self.donut_sub_lbl.config(text="0% • Đang tải...", fg=t["radar"])
 
         self.fig_week.patch.set_facecolor(t["card"])
@@ -2653,10 +2655,9 @@ class ActionDashApp:
 
         active_days = sum(1 for r in weekly_rows if r[2] > 0)
         avg_week_sec = int(sum(r[2] for r in weekly_rows) / (active_days if active_days > 0 else 1))
-        anim_avg_sec = int(round(avg_week_sec * eased_t))
         diff_pct = ((total_day_sec - avg_week_sec) / avg_week_sec * 100) if avg_week_sec > 0 else 0
         sign = "+" if diff_pct >= 0 else ""
-        self.cards[1][2].config(text="0.0h" if raw_t == 0 else format_duration(anim_avg_sec))
+        self.cards[1][2].config(text=format_duration(avg_week_sec))
         self.cards[1][3].config(text=truncate_text(f"Ngày {sel_short} {sign}{diff_pct:.0f}% so với TB tuần", max_kpi_sub))
 
         overall_peak_hour = max(overall_hourly_map, key=overall_hourly_map.get)
@@ -2688,9 +2689,9 @@ class ActionDashApp:
                 label = f"{int(day[8:10])}\n" + (f"thg {month}" if month != last_month else "")
                 last_month = month
                 week_bars.append((off, label, sec))
-            self._draw_weekly_bar_chart(t, week_bars, eased_t, selected=self.week_offset)
+            self._draw_weekly_bar_chart(t, week_bars, selected=self.week_offset)
         else:
-            self._draw_weekly_bar_chart(t, weekly_rows, eased_t, selected=self.selected_date)
+            self._draw_weekly_bar_chart(t, weekly_rows, selected=self.selected_date)
 
         # 3. Biểu đồ giữa
         self._render_mid_chart(raw_t=raw_t, eased_t=eased_t)
@@ -2814,9 +2815,14 @@ class ActionDashApp:
                 tick_lbl.set_color(t["fg"])
                 tick_lbl.set_fontweight("bold")
 
-    def _draw_weekly_bar_chart(self, t: dict, rows: list, eased_t: float, selected):
+    def _draw_weekly_bar_chart(self, t: dict, rows: list, selected):
+        """Hiện thẳng số thật, không chạy hiệu ứng: bấm sang ngày khác thì các cột vẫn y nguyên."""
+        state = (tuple(map(tuple, rows)), selected, self.theme_name, tuple(self.fig_week.get_size_inches()))
+        if state == self._week_chart_state:
+            return
+        self._week_chart_state = state
         self.ax_week.clear()
-        self._draw_clean_bars(self.fig_week, self.ax_week, t, rows, selected, t["accent"], eased_t)
+        self._draw_clean_bars(self.fig_week, self.ax_week, t, rows, selected, t["accent"], 1.0)
         self.canvas_week.draw_idle()
 
     def _draw_hourly_radar_chart(self, t: dict, hourly_map: dict, peak_hour: int, peak_sec: int, raw_t: float):
@@ -2922,6 +2928,12 @@ class ActionDashApp:
         self.canvas_mid.draw_idle()
 
     def _draw_app_weekly_bar_chart(self, t: dict, app_rows: list, monday, sunday, eased_t: float):
+        # Chỉ chạy hiệu ứng khi đổi ứng dụng hoặc đổi tuần, không chạy lại khi bấm sang ngày khác
+        bars = (self.selected_app_exe, self.snapshot["monday"])
+        if eased_t >= 1.0:
+            self._mid_bars_shown = bars
+        elif bars == self._mid_bars_shown:
+            eased_t = 1.0
         total_app_week = sum(r[2] for r in app_rows)
         safe_name = truncate_text(self.selected_app_name or self.selected_app_exe, 24)
         self.mid_title.config(text=f"Tuần này • {safe_name}")
