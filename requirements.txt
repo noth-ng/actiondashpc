@@ -1,0 +1,10 @@
+comtypes
+matplotlib
+numpy
+openpyxl
+pillow
+psutil
+pycaw
+pyinstaller
+pystray
+pywin32

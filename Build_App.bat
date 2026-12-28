@@ -13,6 +13,8 @@ copy /y "dist\ActionDashPC\*.db-wal" "%BAK%\" >nul 2>&1
 copy /y "dist\ActionDashPC\*.db-shm" "%BAK%\" >nul 2>&1
 copy /y "dist\ActionDashPC\*.json" "%BAK%\" >nul 2>&1
 if exist "dist\ActionDashPC\favicons" xcopy /e /i /y /q "dist\ActionDashPC\favicons" "%BAK%\favicons" >nul 2>&1
+if exist "dist\ActionDashPC\app_icons" xcopy /e /i /y /q "dist\ActionDashPC\app_icons" "%BAK%\app_icons" >nul 2>&1
+if exist "dist\ActionDashPC\backups" xcopy /e /i /y /q "dist\ActionDashPC\backups" "%BAK%\backups" >nul 2>&1
 
 set "PY=python"
 if exist ".venv\Scripts\python.exe" set "PY=.venv\Scripts\python.exe"

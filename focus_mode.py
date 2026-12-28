@@ -534,6 +534,23 @@ class FocusModeManager:
             str(k).lower().strip(): v for k, v in (raw_web_labels if isinstance(raw_web_labels, dict) else {}).items()
         }
 
+    def apply_imported_settings(self, imported: dict):
+        """Nhận lịch, danh sách trắng và số phút Pomodoro từ bản sao lưu.
+
+        Giữ nguyên trạng thái bật/tắt hiện tại để không bất ngờ chặn ứng dụng trên máy mới.
+        """
+        enabled, force_now, prev = self.enabled, self.force_now, self._pomo_prev_enabled
+        data = self._default_data()
+        data.update(imported)
+        data["enabled"] = enabled if prev is None else prev
+        data["force_now"] = force_now
+        self._write_dict(data)
+        self.load()
+        self.enabled = enabled
+        if self.pomo_phase == "idle":
+            self.pomo_remaining_sec = self.pomo_focus_min * 60
+        self._notify_state_changed()
+
     def _write_dict(self, data: dict):
         try:
             parent = os.path.dirname(os.path.abspath(self.config_path))

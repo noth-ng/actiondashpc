@@ -10,6 +10,7 @@ except Exception:
     pass
 
 from report_exporter import prompt_export_excel
+from backup_transfer import BackupError, app_icon_filename, create_backup_zip, restore_backup_zip
 from focus_mode import FocusModeManager, FocusModeWindow
 from brand_colors import get_brand_border_color, get_brand_color
 from concurrent.futures import ThreadPoolExecutor
@@ -25,7 +26,7 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import ttk, messagebox, simpledialog
+from tkinter import ttk, filedialog, messagebox, simpledialog
 import traceback
 import urllib.parse
 import urllib.request
@@ -935,6 +936,13 @@ class ActionDashApp:
             if pil_img is None:
                 # Ghi nhớ để không gọi lại ExtractIconEx mỗi 5 giây cho tệp không có icon
                 self._icon_extract_failed.add(fail_key)
+        if pil_img is None:
+            # Ứng dụng không có trên máy này: dùng icon mang theo từ bản sao lưu (nếu có)
+            try:
+                with Image.open(os.path.join(APP_DIR, "app_icons", app_icon_filename(key))) as saved:
+                    pil_img = saved.convert("RGBA")
+            except OSError:
+                pass
         if pil_img:
             self.list_icon_cache[key] = ImageTk.PhotoImage(pil_img.resize((28, 28), Image.Resampling.LANCZOS))
             self.donut_icon_cache[key] = np.asarray(pil_img.resize((36, 36), Image.Resampling.LANCZOS))
@@ -1015,6 +1023,105 @@ class ActionDashApp:
                 )
 
         threading.Thread(target=worker, daemon=True).start()
+
+    # --- Sao lưu / khôi phục bằng tệp .zip (chuyển máy) ---
+    def _show_backup_menu(self):
+        menu = tk.Menu(self.root, tearoff=0, font=("Segoe UI", 10))
+        menu.add_command(label="Sao lưu toàn bộ ra tệp .zip...", command=self._export_zip)
+        menu.add_command(label="Khôi phục từ tệp .zip...", command=self._import_zip)
+        btn = self.backup_btn
+        menu.tk_popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height())
+
+    def _backup_btn_text(self) -> str:
+        return "💾 Sao lưu" if self._layout_mode == "wide" else "💾"
+
+    def _run_backup_job(self, busy_text: str, job, on_done):
+        """Chạy job ở luồng nền để không đứng giao diện, rồi gọi on_done(kết quả) ở luồng chính."""
+        self.backup_btn.config(text=busy_text, state="disabled")
+
+        def finish(result, err_text):
+            self.backup_btn.config(text=self._backup_btn_text(), state="normal")
+            if err_text:
+                messagebox.showerror("Lỗi sao lưu / khôi phục", err_text, parent=self.root)
+            else:
+                on_done(result)
+
+        def worker():
+            result, err_text = None, ""
+            try:
+                result = job()
+            except BackupError as exc:
+                err_text = str(exc)
+            except Exception as exc:
+                _log_boot_crash("BACKUP", traceback.format_exc())
+                err_text = f"Không thực hiện được:\n{exc}"
+            self.root.after(0, lambda: finish(result, err_text))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _export_zip(self):
+        path = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="Sao lưu toàn bộ dữ liệu ra tệp .zip",
+            defaultextension=".zip",
+            initialfile=f"ActionDash_SaoLuu_{datetime.now().strftime('%Y-%m-%d')}.zip",
+            filetypes=[("Tệp sao lưu (*.zip)", "*.zip")],
+        )
+        if not path:
+            return
+        self._run_backup_job(
+            "⏳ Đang lưu...",
+            lambda: create_backup_zip(self.db, path, APP_DIR, self.focus_manager.config_path),
+            lambda saved: messagebox.showinfo(
+                "Sao lưu thành công",
+                f"Đã lưu tại:\n{saved}\n\nChép tệp này sang máy mới, mở ActionDash PC rồi chọn "
+                "Sao lưu > Khôi phục từ tệp .zip.\n\nTệp chứa lịch sử sử dụng máy, đừng chia sẻ công khai.",
+                parent=self.root,
+            ),
+        )
+
+    def _import_zip(self):
+        path = filedialog.askopenfilename(
+            parent=self.root,
+            title="Chọn tệp sao lưu ActionDash PC",
+            filetypes=[("Tệp sao lưu (*.zip)", "*.zip")],
+        )
+        if not path:
+            return
+        if not messagebox.askyesno(
+            "Khôi phục dữ liệu",
+            "Các ngày trong bản sao lưu sẽ được thêm vào máy này.\n"
+            "Ngày nào có ở cả hai nơi thì giữ bên có nhiều thời gian sử dụng hơn.\n"
+            "Lịch và danh sách trắng Focus sẽ được thay bằng bản trong tệp.\n\n"
+            "Dữ liệu hiện tại được sao lưu lại trước khi thay đổi. Tiếp tục?",
+            parent=self.root,
+        ):
+            return
+        self._run_backup_job(
+            "⏳ Đang khôi phục...",
+            lambda: restore_backup_zip(self.db, path, APP_DIR),
+            self._on_zip_restored,
+        )
+
+    def _on_zip_restored(self, result: dict):
+        if result["focus"]:
+            self.focus_manager.apply_imported_settings(result["focus"])
+            win = getattr(self, "_focus_win", None)
+            if win is not None and win.winfo_exists():
+                win._refresh_all()
+        self.list_icon_cache.clear()
+        self.sub_icon_cache.clear()
+        self.donut_icon_cache.clear()
+        self.favicon_applied.clear()
+        self.fallback_used.clear()
+        self.request_data_load(animate=True, force_refresh=True)
+        messagebox.showinfo(
+            "Khôi phục thành công",
+            f"Đã khôi phục {result['restored_days']} ngày"
+            f" (giữ nguyên {result['kept_days']} ngày đã có sẵn trên máy này).\n\n"
+            f"Dữ liệu trước khi khôi phục được lưu tại:\n{result['safety_path']}",
+            parent=self.root,
+        )
 
     def _trim_memory_usage(self):
         if self.root.state() != "withdrawn":
@@ -1819,6 +1926,19 @@ class ActionDashApp:
         )
         self.export_btn.pack(side="right", padx=(0, 6))
 
+        # Nút sao lưu / khôi phục toàn bộ dữ liệu bằng tệp .zip
+        self.backup_btn = tk.Button(
+            self.header_right,
+            text="💾 Sao lưu",
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            command=self._show_backup_menu,
+        )
+        self.backup_btn.pack(side="right", padx=(0, 6))
+
         # Nút mở cài đặt Lịch & Whitelist Focus Mode
         self.focus_schedule_btn = tk.Button(
             self.header_right,
@@ -2134,7 +2254,12 @@ class ActionDashApp:
         # 1. Header tự xuống dòng khi cửa sổ hẹp
         self.header_left.pack_forget()
         self.header_right.pack_forget()
-        if mode == "compact":
+        # Cửa sổ hẹp: hàng nút nằm riêng bên dưới tiêu đề và thu gọn lề để không bị cắt
+        for btn in self.header_right.winfo_children():
+            btn.configure(padx=10 if mode == "wide" else 4)
+        if str(self.backup_btn["state"]) == "normal":
+            self.backup_btn.config(text=self._backup_btn_text())
+        if mode != "wide":
             self.header_left.pack(fill="x", anchor="w")
             self.header_right.pack(fill="x", anchor="w", pady=(6, 0))
             self.title_lbl.config(font=("Segoe UI", 14, "bold"))
@@ -2354,6 +2479,7 @@ class ActionDashApp:
             self.refresh_btn,
             self.limit_btn,
             self.export_btn,
+            self.backup_btn,
             self.focus_schedule_btn,
         ):
             btn.configure(bg=t["card"], fg=t["fg"], activebackground=t["pill"], activeforeground=t["fg"])
