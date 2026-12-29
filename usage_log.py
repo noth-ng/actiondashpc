@@ -3,6 +3,7 @@ import os
 import sqlite3
 import sys
 import threading
+import time
 
 # Mọi trang mở trong cửa sổ ẩn danh đều ghi chung dưới một tên, không ghi là trang nào
 PRIVATE_SITE_NAME = "Ẩn danh"
@@ -54,17 +55,29 @@ class UsageDatabase:
         if not force and os.path.exists(backup_path):
             return None
 
-        with self._lock:
-            if force and os.path.exists(backup_path):
+        # Chép ra tệp tạm rồi mới thay: tắt máy hay đầy ổ đĩa giữa chừng thì bản sao lưu cũ vẫn còn nguyên
+        tmp_path = f"{backup_path}.{threading.get_ident()}.tmp"
+        try:
+            with self._lock:
+                dst_conn = sqlite3.connect(tmp_path)
                 try:
-                    os.remove(backup_path)
-                except OSError:
-                    pass
-            dst_conn = sqlite3.connect(backup_path)
+                    self.conn.backup(dst_conn)
+                finally:
+                    dst_conn.close()
+            for attempt in range(20):
+                try:
+                    os.replace(tmp_path, backup_path)
+                    break
+                except PermissionError:  # Phần mềm diệt virus hoặc OneDrive có thể đang giữ tệp trong chốc lát
+                    if attempt == 19:
+                        raise
+                    time.sleep(0.15)
+        except BaseException:
             try:
-                self.conn.backup(dst_conn)
-            finally:
-                dst_conn.close()
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
 
         try:
             backups = sorted(
@@ -77,6 +90,11 @@ class UsageDatabase:
             pass
 
         return backup_path
+
+    def close(self):
+        """Gộp nhật ký tạm vào tệp chính rồi đóng, gọi khi thoát hẳn ứng dụng."""
+        with self._lock:
+            self.conn.close()
 
     def _init_tables(self):
         with self._lock:
@@ -316,8 +334,9 @@ class UsageDatabase:
         sub_category: str | None = None,
         seconds: int = 1,
         is_web: bool = False,
-    ) -> tuple[int, int | None]:
-        with self._lock:
+    ):
+        # "with conn": lưu một lần ở cuối, có lỗi giữa chừng thì hủy cả lượt để các bảng luôn khớp nhau
+        with self._lock, self.conn:
             self.conn.execute(
                 """
                 INSERT INTO daily_usage (date, exe_name, app_name, category, seconds)
@@ -373,22 +392,6 @@ class UsageDatabase:
                     """,
                     (exe_name, exe_path),
                 )
-
-            self.conn.commit()
-
-            row_sec = self.conn.execute(
-                "SELECT seconds FROM daily_usage WHERE date = ? AND exe_name = ?",
-                (date_str, exe_name),
-            ).fetchone()
-            total_sec = int(row_sec[0]) if row_sec else seconds
-
-            row_lim = self.conn.execute(
-                "SELECT limit_minutes FROM app_limits WHERE exe_name = ?",
-                (exe_name,),
-            ).fetchone()
-            limit_min = int(row_lim[0]) if row_lim else None
-
-            return total_sec, limit_min
 
     def save_app_path(self, exe_name: str, exe_path: str):
         if not exe_name or not exe_path:
@@ -606,43 +609,3 @@ class UsageDatabase:
             (o, m.isoformat(), sum(int(by_date.get((m + timedelta(days=i)).isoformat()) or 0) for i in range(7)))
             for o, m in zip(offsets, mondays)
         ]
-
-    def get_app_weekly_usage(self, exe_name: str, week_offset: int = 0) -> list[tuple]:
-        today = datetime.now().date()
-        monday = today - timedelta(days=today.weekday()) + timedelta(weeks=week_offset)
-        sunday = monday + timedelta(days=6)
-        day_names = ["T2", "T3", "T4", "T5", "T6", "T7", "CN"]
-
-        start_str = monday.strftime("%Y-%m-%d")
-        end_str = sunday.strftime("%Y-%m-%d")
-
-        with self._lock:
-            if exe_name.startswith("web::"):
-                site_key = exe_name[5:].strip().lower()
-                rows = self.conn.execute(
-                    """
-                    SELECT date, SUM(seconds)
-                    FROM window_usage
-                    WHERE LOWER(TRIM(sub_title)) = ? AND date BETWEEN ? AND ?
-                    GROUP BY date
-                    """,
-                    (site_key, start_str, end_str),
-                ).fetchall()
-            else:
-                rows = self.conn.execute(
-                    """
-                    SELECT date, SUM(seconds)
-                    FROM daily_usage
-                    WHERE exe_name = ? AND date BETWEEN ? AND ?
-                    GROUP BY date
-                    """,
-                    (exe_name, start_str, end_str),
-                ).fetchall()
-
-        totals_by_date = {r[0]: int(r[1] or 0) for r in rows}
-        result = []
-        for idx in range(7):
-            cur_d = monday + timedelta(days=idx)
-            d_str = cur_d.strftime("%Y-%m-%d")
-            result.append((d_str, day_names[idx], totals_by_date.get(d_str, 0)))
-        return result

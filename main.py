@@ -1,4 +1,8 @@
 import os as _os, sys as _sys, datetime as _dt
+# numpy mở sẵn một luồng cho mỗi nhân CPU và giữ hơn 600 MB cho chúng; app chỉ vẽ biểu đồ nên một luồng là đủ.
+# Phải đặt trước khi bất kỳ tệp nào nạp numpy.
+for _name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS"):
+    _os.environ.setdefault(_name, "1")
 try:
     _bdir = _os.path.dirname(_os.path.abspath(_sys.executable)) if getattr(_sys, "frozen", False) else _os.path.dirname(_os.path.abspath(__file__))
     _trace_path = _os.path.join(_bdir, "startup_trace.log")
@@ -9,7 +13,6 @@ try:
 except Exception:
     pass
 
-from report_exporter import prompt_export_excel
 from backup_transfer import BackupError, app_icon_filename, create_backup_zip, restore_backup_zip
 from focus_mode import FocusModeManager, FocusModeWindow
 import dialogs
@@ -49,6 +52,7 @@ sys.excepthook = lambda et, ev, tb: _log_boot_crash("MAIN", "".join(traceback.fo
 if hasattr(threading, "excepthook"):
     threading.excepthook = lambda a: _log_boot_crash("THREAD", "".join(traceback.format_exception(a.exc_type, a.exc_value, a.exc_traceback)))
 
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.colors import LinearSegmentedColormap, to_rgba
 from matplotlib.figure import Figure
@@ -345,6 +349,13 @@ def resolve_site_domain(sub_title: str) -> str | None:
 def is_mouse_button_down() -> bool:
     # Kiểm cả hai nút vì người thuận tay trái có thể đã đổi nút chuột
     return any(ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000 for vk in (0x01, 0x02))
+
+
+def set_widget(widget, **options):
+    """Như widget.config() nhưng bỏ qua những gì không đổi, để không vẽ lại vô ích ở từng khung hình."""
+    changed = {k: v for k, v in options.items() if str(widget.cget(k)) != str(v)}
+    if changed:
+        widget.config(**changed)
 
 
 def set_window_redraw(widget, enabled: bool):
@@ -772,15 +783,25 @@ class ActionDashApp:
         self.tray_icon = None
         self._layout_mode = None  # "wide" | "medium" | "compact"
         self._resize_after_id = None
-        self._week_chart_state = None   # Nội dung biểu đồ tuần đang hiện, để không vẽ lại khi không đổi
+        # Nội dung đang hiện của từng biểu đồ, để không dựng lại khi không đổi (None: phải dựng lại)
+        self._week_chart_state = None
+        self._mid_chart_state = None
+        self._donut_state = None
+        self._chart_backgrounds: dict = {}  # Khung vẽ -> (các phần chuyển động, ảnh nền không có chúng)
+        self._radar_parts = None        # (giao diện + kích thước, các phần cần cập nhật của biểu đồ vòng giờ)
+        self._donut_size = None         # Kích thước mà khung biểu đồ tròn đã được canh vừa
         self._part_runs = {}            # Từng phần: (nội dung đang hiện, lượt hiệu ứng đã vẽ nó)
         self._laid_out_size = None      # Kích thước cửa sổ đã sắp xếp nội dung gần nhất
+        self._was_zoomed = False
         self._redraw_paused = False     # Đang tạm ngừng cập nhật màn hình để sắp xếp lại
         self._header_layout = (None, False)  # (nút nằm dòng riêng, cửa sổ hẹp)
 
         self.list_icon_cache: dict[str, ImageTk.PhotoImage] = {}
         self.sub_icon_cache: dict[str, ImageTk.PhotoImage] = {}
         self.donut_icon_cache: dict[str, np.ndarray] = {}
+        self._item_pil: dict[str, Image.Image] = {}  # Ảnh gốc của mục, để tạo icon biểu đồ tròn khi cần
+        self._icons_to_save: list[tuple[str, str]] = []
+        self._icon_files_checked: set[str] = set()
         self.fallback_used: set[str] = set()
         self.favicon_applied: dict[str, Image.Image] = {}  # Mục -> ảnh đang dùng, để thay khi có bản nét hơn
         self._favicon_refresh_scheduled = False
@@ -816,6 +837,8 @@ class ActionDashApp:
 
         self.expanded_apps = set()
         self.list_hitboxes = []
+        self._list_drawn = (0.0, 0.0)   # Khoảng cuộn đã vẽ của danh sách (chỉ vẽ các dòng nhìn thấy)
+        self._list_progress = 1.0
         self.hovered_target = None
 
         self.hovered_radar_hour = None
@@ -871,6 +894,13 @@ class ActionDashApp:
         self.request_data_load(animate=True)
         self._auto_refresh()
 
+    def _post(self, callback):
+        """Nhờ luồng giao diện chạy callback; bỏ qua nếu cửa sổ vừa bị đóng hẳn."""
+        try:
+            self.root.after(0, callback)
+        except (RuntimeError, tk.TclError):
+            pass
+
     def _handle_tk_exception(self, exc_type, exc_value, exc_tb):
         err_msg = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
         try:
@@ -885,7 +915,7 @@ class ActionDashApp:
         if now_ts - getattr(self, "_last_error_dialog_ts", 0.0) < 30.0:
             return
         self._last_error_dialog_ts = now_ts
-        self.root.after(0, lambda: dialogs.showerror("Lỗi giao diện", f"Đã xảy ra lỗi:\n{exc_value}"))
+        self._post(lambda: dialogs.showerror("Lỗi giao diện", f"Đã xảy ra lỗi:\n{exc_value}"))
 
     def _on_favicon_ready(self, _domain: str):
         if self._favicon_refresh_scheduled:
@@ -897,15 +927,6 @@ class ActionDashApp:
         self._favicon_refresh_scheduled = False
         if not self.snapshot:
             return
-        for item in self.snapshot["daily_items"] + self.snapshot["weekly_items"]:
-            self._ensure_item_icons(item)
-        for sub_map in (
-            self.snapshot.get("window_breakdown", {}),
-            self.snapshot.get("weekly_window_breakdown", {}),
-        ):
-            for sub_list in sub_map.values():
-                for sub_title, _, _ in sub_list:
-                    self._ensure_sub_favicon(sub_title)
         if not self._is_animating:
             self._draw_app_list(1.0)
             if not self._is_donut_animating:
@@ -993,11 +1014,52 @@ class ActionDashApp:
         if not is_fallback:  # Icon mượn tạm của trình duyệt / Windows thì không phải màu của mục này
             set_icon_color(name, pil_img)
         self.list_icon_cache[key] = ImageTk.PhotoImage(fit_icon(pil_img, 28))
-        self.donut_icon_cache[key] = np.asarray(fit_icon(pil_img, 96))
+        self._item_pil[key] = pil_img
+        self.donut_icon_cache.pop(key, None)
         if is_fallback:
             self.fallback_used.add(key)
         else:
             self.fallback_used.discard(key)
+
+    def _donut_icon(self, key: str) -> np.ndarray | None:
+        if key not in self.donut_icon_cache and key in self._item_pil:
+            self.donut_icon_cache[key] = np.asarray(fit_icon(self._item_pil[key], 96))
+        return self.donut_icon_cache.get(key)
+
+    def _request_favicons(self, items: list[dict], sub_maps: list[dict]):
+        """Tải trước logo các trang web trong khoảng đang xem (chạy ở luồng nền)."""
+        for item in items:
+            if item.get("is_web") and item["name"] != PRIVATE_SITE_NAME:
+                domain = item.get("domain") or self._site_domain(item["name"])
+                # Chỉ hỏi thẳng những trang thực sự dùng, không gọi tới các trang quảng cáo tự bật
+                self.favicon_mgr.request_favicon(domain, ask_site=item["seconds"] >= 60)
+        for title in {sub[0] for sub_map in sub_maps for subs in sub_map.values() for sub in subs}:
+            name = sanitize_tk_text(title).strip()
+            if name != PRIVATE_SITE_NAME:
+                self.favicon_mgr.request_favicon(self._site_domain(name))
+
+    def _queue_icon_saving(self, items: list[dict]):
+        """Ứng dụng chưa có tệp icon: lưu dần lúc rảnh, để gỡ cài đặt rồi vẫn hiện đúng hình trong lịch sử."""
+        was_idle = not self._icons_to_save
+        for item in items:
+            key, path = item["key"], item.get("exe_path")
+            if item.get("is_web") or not path or key in self._icon_files_checked:
+                continue
+            self._icon_files_checked.add(key)
+            if not os.path.exists(os.path.join(APP_DIR, "app_icons", app_icon_filename(key))):
+                self._icons_to_save.append((key, path))
+        if was_idle and self._icons_to_save:
+            self.root.after(1500, self._save_next_icon)
+
+    def _save_next_icon(self):
+        if not self._icons_to_save:
+            return
+        if not (self._is_animating or self._is_mid_animating or self._is_donut_animating):
+            key, path = self._icons_to_save.pop()
+            self._load_app_pil(key, path)
+            if key not in self.list_icon_cache:
+                self._app_pil_cache.pop((key, path), None)  # Chưa cần hiện: chỉ lưu tệp, không giữ trong RAM
+        self.root.after(80, self._save_next_icon)
 
     def _load_app_pil(self, exe_name: str, exe_path: str | None) -> Image.Image | None:
         """Icon thật của ứng dụng; nhớ cả kết quả "không có" để không dò lại mỗi 5 giây."""
@@ -1047,7 +1109,7 @@ class ActionDashApp:
 
     def _listen_show_signal(self):
         while self.tracker.running:
-            if kernel32.WaitForSingleObject(self.show_event, 500) == 0:
+            if kernel32.WaitForSingleObject(self.show_event, 5000) == 0:
                 self.show_window()
 
     def _setup_tray(self, app_pil: Image.Image):
@@ -1080,8 +1142,7 @@ class ActionDashApp:
             try:
                 path = self.db.backup_database(force=True)
                 if path:
-                    self.root.after(
-                        0,
+                    self._post(
                         lambda: dialogs.showinfo(
                             "Sao lưu thành công",
                             f"Đã sao lưu an toàn cơ sở dữ liệu tại:\n{path}",
@@ -1090,8 +1151,7 @@ class ActionDashApp:
             except Exception as exc:
                 # Giữ nội dung lỗi lại: Python xóa biến exc ngay khi ra khỏi khối except
                 err_text = str(exc)
-                self.root.after(
-                    0,
+                self._post(
                     lambda: dialogs.showerror("Lỗi sao lưu", f"Không thể sao lưu dữ liệu:\n{err_text}"),
                 )
 
@@ -1127,7 +1187,7 @@ class ActionDashApp:
             except Exception as exc:
                 _log_boot_crash("BACKUP", traceback.format_exc())
                 err_text = f"Không thực hiện được:\n{exc}"
-            self.root.after(0, lambda: finish(result, err_text))
+            self._post(lambda: finish(result, err_text))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1184,6 +1244,7 @@ class ActionDashApp:
         self.list_icon_cache.clear()
         self.sub_icon_cache.clear()
         self.donut_icon_cache.clear()
+        self._item_pil.clear()
         self.favicon_applied.clear()
         self.fallback_used.clear()
         self.request_data_load(animate=True, force_refresh=True)
@@ -1204,6 +1265,7 @@ class ActionDashApp:
         self.list_icon_cache.clear()
         self.sub_icon_cache.clear()
         self.donut_icon_cache.clear()
+        self._item_pil.clear()
         self.favicon_applied.clear()
         self.fallback_used.clear()
         self._app_pil_cache.clear()
@@ -1212,10 +1274,11 @@ class ActionDashApp:
 
         try:
             self.app_canvas.delete("all")
-            self._week_chart_state = None
+            self._week_chart_state = self._mid_chart_state = self._donut_state = self._radar_parts = None
+            self._chart_backgrounds.clear()
             self.ax_week.clear()
-            self.ax_mid.clear()
-            self.ax_donut.clear()
+            self.fig_mid.clear()
+            self._remove_donut_artists()
         except Exception:
             pass
 
@@ -1230,11 +1293,12 @@ class ActionDashApp:
             pass
 
     def hide_to_tray(self):
+        self._was_zoomed = self.root.state() == "zoomed"
         self.root.withdraw()
         self.root.after(150, self._trim_memory_usage)
 
     def show_window(self, icon=None, item=None):
-        self.root.after(0, self._restore_window)
+        self._post(self._restore_window)
 
     def _roll_over_day(self) -> bool:
         """Khi đã sang ngày mới: chuyển sang hôm nay nếu đang xem 'hôm nay' cũ hoặc đang ẩn."""
@@ -1261,8 +1325,10 @@ class ActionDashApp:
 
     def _restore_window(self):
         self._roll_over_day()
-        self.root.deiconify()
-        self.root.state("normal")
+        if self.root.state() == "withdrawn" and self._was_zoomed:
+            self.root.state("zoomed")  # Đang phóng to lúc ẩn thì mở lại cũng phóng to
+        elif self.root.state() != "zoomed":
+            self.root.deiconify()
         self.root.lift()
         self.root.focus_force()
         self.request_data_load(animate=True, force_refresh=True)
@@ -1271,7 +1337,20 @@ class ActionDashApp:
         self.tracker.stop()
         if self.tray_icon:
             self.tray_icon.stop()
-        self.root.after(0, self.root.destroy)
+        self._post(self.root.destroy)
+
+    def shutdown(self):
+        """Dọn dẹp sau khi cửa sổ đã đóng hẳn: dừng theo dõi rồi mới đóng cơ sở dữ liệu."""
+        self.tracker.stop()
+        if self.tracker.is_alive():
+            self.tracker._thread.join(timeout=3)
+        self.favicon_mgr._executor.shutdown(wait=False, cancel_futures=True)
+        self.db.close()
+
+    def _export_excel(self):
+        from report_exporter import prompt_export_excel  # Chỉ nạp khi cần: mở app nhanh hơn và đỡ tốn RAM
+
+        prompt_export_excel(self.root, self.db)
 
     def toggle_autostart(self):
         if not getattr(sys, "frozen", False):
@@ -1432,7 +1511,9 @@ class ActionDashApp:
                     self._day_items_cache.update(new_cache_entries)
                     self._on_data_loaded(snap, animate=animate)
 
-                self.root.after(0, finish)
+                self._post(finish)
+                if animate:
+                    self._request_favicons(daily_items + weekly_items, [remaining_sub_map, weekly_window_breakdown])
             except Exception as exc:
                 self._handle_tk_exception(type(exc), exc, exc.__traceback__)
 
@@ -1442,12 +1523,14 @@ class ActionDashApp:
                     self.is_loading = False
                     self._is_fetching_data = False
 
-                self.root.after(0, fail)
+                self._post(fail)
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_data_loaded(self, snap: dict, animate: bool):
         self.is_loading = False
+        if self.root.state() == "withdrawn":
+            return  # Đang ẩn dưới khay: không giữ gì trong RAM, lúc mở lại cửa sổ sẽ đọc lại từ đầu
         self.selected_date = snap["target_date"]
         self.week_dates = [r[0] for r in snap["weekly_rows"]]
         self._sync_modes_with_selection(snap["unselected"])
@@ -1457,23 +1540,8 @@ class ActionDashApp:
         if not animate and self.snapshot is not None and snap == self.snapshot:
             return
 
-        seen_keys = set()
-        for item_list in (snap["daily_items"], snap["weekly_items"]):
-            for item in item_list:
-                k = item["key"]
-                if k not in seen_keys:
-                    seen_keys.add(k)
-                    self._ensure_item_icons(item)
-
-        for sub_map in (
-            snap.get("window_breakdown", {}),
-            snap.get("weekly_window_breakdown", {}),
-        ):
-            for sub_list in sub_map.values():
-                for sub_title, _, _ in sub_list:
-                    self._ensure_sub_favicon(sub_title)
-
         self.snapshot = snap
+        self._queue_icon_saving(snap["weekly_items"])
 
         if animate:
             self._start_full_animation()
@@ -1491,30 +1559,41 @@ class ActionDashApp:
         if not self.selected_app_exe:
             self.cards[0][2].config(text="0.0h")
             self.cards[0][3].config(text="Đang đọc dữ liệu lịch sử...")
-        self.donut_sub_lbl.config(text="0% • Đang tải...", fg=t["radar"])
+        if not self.snapshot:  # Lần đầu mở: tô nền cho hai biểu đồ còn trống
+            for fig, ax, canvas in (
+                (self.fig_week, self.ax_week, self.canvas_week), (self.fig_mid, self.ax_mid, self.canvas_mid),
+            ):
+                fig.patch.set_facecolor(t["card"])
+                ax.set_facecolor(t["card"])
+                canvas.draw_idle()
+        self._draw_app_donut_chart(t, [], 0, self.donut_badge.cget("text"), raw_t=0.0, eased_t=0.0)
+        set_widget(self.donut_sub_lbl, text="0% • Đang tải...", fg=t["radar"])
 
-        self.fig_week.patch.set_facecolor(t["card"])
-        self.ax_week.set_facecolor(t["card"])
-        self.canvas_week.draw_idle()
+    def _show_chart(self, canvas, moving: list, done: bool):
+        """Đưa biểu đồ lên màn hình. Đang chạy hiệu ứng thì chỉ vẽ các phần chuyển động (theo thứ tự từ dưới
+        lên) đè lên ảnh nền đã lưu, vì vẽ lại cả lưới và nhãn ở mỗi khung hình gây giật."""
+        if done or not moving:
+            canvas.draw_idle()
+            return
+        fig, saved = canvas.figure, self._chart_backgrounds.get(canvas)
+        if saved is None or saved[0] is not moving:
+            shown = [part.get_visible() for part in moving]
+            for part in moving:
+                part.set_visible(False)
+            FigureCanvasAgg.draw(canvas)  # Vẽ vào bộ nhớ, chưa hiện ra màn hình
+            for part, visible in zip(moving, shown):
+                part.set_visible(visible)
+            saved = self._chart_backgrounds[canvas] = (moving, canvas.copy_from_bbox(fig.bbox))
+        canvas.restore_region(saved[1])
+        renderer = canvas.get_renderer()
+        for part in moving:
+            part.draw(renderer)
+        canvas.blit(fig.bbox)
 
-        self.fig_mid.patch.set_facecolor(t["card"])
-        self.ax_mid.set_facecolor(t["card"])
-        self.canvas_mid.draw_idle()
-
-        self.ax_donut.clear()
-        self.fig_donut.patch.set_facecolor(t["card"])
-        self.ax_donut.set_facecolor(t["card"])
-        self.ax_donut.set_aspect("equal")
-        self.ax_donut.set_xlim(-1.75, 1.75)
-        self.ax_donut.set_ylim(-1.72, 1.56)
-        self.ax_donut.axis("off")
-        self.ax_donut.add_patch(Wedge((0, 0), 1.0, 0, 360, width=0.17, facecolor=t["pill"], edgecolor="none"))
-        self.ax_donut.text(
-            0, 0, "0.0h",
-            ha="center", va="center", color=t["fg"], fontsize=10.5, fontweight="bold",
-            bbox=dict(boxstyle="round,pad=0.45,rounding_size=0.35", facecolor=t["pill"], edgecolor="none"),
-        )
-        self.canvas_donut.draw_idle()
+    def _next_frame(self, frame_start: float, step):
+        """Hẹn khung hình kế tiếp, trừ đi thời gian vừa dùng để chuẩn bị khung hình này."""
+        spent_ms = int((time.perf_counter() - frame_start) * 1000)
+        return self.root.after(max(4, FRAME_INTERVAL_MS - spent_ms), step)
 
     # --- Animation toàn màn hình ---
     def _start_full_animation(self):
@@ -1535,7 +1614,7 @@ class ActionDashApp:
         self._render_frame(raw_t=raw_t, eased_t=eased_t, elapsed=elapsed)
 
         if raw_t < 1.0:
-            self._anim_after_id = self.root.after(FRAME_INTERVAL_MS, self._full_animation_step)
+            self._anim_after_id = self._next_frame(self._anim_start_time + elapsed, self._full_animation_step)
         else:
             self._is_animating = False
             self._anim_after_id = None
@@ -1567,7 +1646,7 @@ class ActionDashApp:
         self._render_mid_chart(raw_t=raw_t, eased_t=eased_t)
 
         if raw_t < 1.0:
-            self._mid_anim_after_id = self.root.after(FRAME_INTERVAL_MS, self._mid_animation_step)
+            self._mid_anim_after_id = self._next_frame(self._mid_anim_start_time + elapsed, self._mid_animation_step)
         else:
             self._is_mid_animating = False
             self._mid_anim_after_id = None
@@ -1599,7 +1678,7 @@ class ActionDashApp:
         self._render_donut_section(raw_t=raw_t, eased_t=eased_t)
 
         if raw_t < 1.0:
-            self._donut_anim_after_id = self.root.after(FRAME_INTERVAL_MS, self._donut_animation_step)
+            self._donut_anim_after_id = self._next_frame(self._donut_anim_start_time + elapsed, self._donut_animation_step)
         else:
             self._is_donut_animating = False
             self._donut_anim_after_id = None
@@ -1778,28 +1857,28 @@ class ActionDashApp:
                     week_tag = self._period_name().lower()
                     monday, sunday = self._period_bounds()
                 if self._layout_mode == "compact":
-                    self.table_title.config(
-                        text=f"Ứng dụng & Web {week_tag} ({monday.strftime('%d/%m')} - {sunday.strftime('%d/%m/%Y')})"
+                    set_widget(
+                        self.table_title, text=f"Ứng dụng & Web {week_tag} ({monday.strftime('%d/%m')} - {sunday.strftime('%d/%m/%Y')})"
                     )
                 else:
                     # Bỏ phần hướng dẫn khi không đủ chỗ, nếu không tiêu đề che mất nút "Theo ngày"
                     roomy = self.root.winfo_width() >= 1000 and not self._shows_seven_weeks()
-                    self.table_title.config(
-                        text=(
+                    set_widget(
+                        self.table_title, text=(
                             f"Ứng dụng & Trang web {week_tag} "
                             f"(Từ {monday.strftime('%d/%m/%Y')} đến {sunday.strftime('%d/%m/%Y')})"
                             f"{' (Bấm vào mục để xem chi tiết)' if roomy else ''}"
                         )
                     )
             else:
-                self.table_title.config(text="Ứng dụng & Trang web theo tuần")
+                set_widget(self.table_title, text="Ứng dụng & Trang web theo tuần")
         else:
             sel_short = datetime.strptime(self.selected_date, "%Y-%m-%d").strftime("%d/%m")
             if self._layout_mode == "compact":
-                self.table_title.config(text=f"Ứng dụng & Web ngày {sel_short}")
+                set_widget(self.table_title, text=f"Ứng dụng & Web ngày {sel_short}")
             else:
-                self.table_title.config(
-                    text=f"Ứng dụng & Trang web ngày {sel_short} (Bấm vào mục để xem chi tiết)"
+                set_widget(
+                    self.table_title, text=f"Ứng dụng & Trang web ngày {sel_short} (Bấm vào mục để xem chi tiết)"
                 )
 
     def set_mid_chart_mode(self, mode: str):
@@ -1809,6 +1888,7 @@ class ActionDashApp:
             active_items, _ = self._get_active_list_data()
             if active_items:
                 first = active_items[0]
+                self._ensure_item_icons(first)  # Để biết màu của mục trước khi vẽ cột
                 self.selected_app_exe = first["key"]
                 self.selected_app_name = first["name"]
                 self.selected_parent_exe = first.get("parent_exe", first["key"])
@@ -1827,8 +1907,9 @@ class ActionDashApp:
         if not self.snapshot:
             return
         app_exe = self.selected_app_exe
-        radar_range = self.snapshot["radar_range"]
-        radar_hourly_map = self.snapshot["radar_hourly_map"]
+        snap = self.snapshot  # Giữ lại: cửa sổ có thể bị ẩn (xóa snapshot) trong lúc đang đọc
+        radar_range = snap["radar_range"]
+        radar_hourly_map = snap["radar_hourly_map"]
 
         def worker():
             try:
@@ -1839,9 +1920,9 @@ class ActionDashApp:
                 )
 
                 app_week = []
-                if self.snapshot and app_exe:
-                    by_date = self.snapshot.get("daily_items_by_date", {})
-                    for d, d_lbl, _ in self.snapshot["period_rows"]:
+                if app_exe:
+                    by_date = snap["daily_items_by_date"]
+                    for d, d_lbl, _ in snap["period_rows"]:
                         sec_for_day = sum(
                             it["seconds"] for it in by_date.get(d, []) if it["key"] == app_exe
                         )
@@ -1866,7 +1947,7 @@ class ActionDashApp:
                     elif not self._is_animating and not self._is_mid_animating:
                         self._render_mid_chart(raw_t=1.0, eased_t=1.0)
 
-                self.root.after(0, apply_mid)
+                self._post(apply_mid)
             except Exception as exc:
                 self._handle_tk_exception(type(exc), exc, exc.__traceback__)
 
@@ -1876,13 +1957,13 @@ class ActionDashApp:
     def _update_radar_subtitle_text(self, sec: int, hour: int | None):
         t = THEMES[self.theme_name]
         if hour is not None:
-            self.mid_sub_val_lbl.config(text=format_vn_natural(sec), fg=t["radar"])
+            set_widget(self.mid_sub_val_lbl, text=format_vn_natural(sec), fg=t["radar"])
             is_estimated = self.selected_app_exe and self.snapshot and self.snapshot["app_hourly_estimated"]
             note = " (ước tính)" if is_estimated else ""
-            self.mid_sub_hour_lbl.config(text=f"  •  {format_vn_hour_name(hour)}{note}", fg=t["fg"])
+            set_widget(self.mid_sub_hour_lbl, text=f"  •  {format_vn_hour_name(hour)}{note}", fg=t["fg"])
         else:
-            self.mid_sub_val_lbl.config(text="0 phút", fg=t["sub_fg"])
-            self.mid_sub_hour_lbl.config(text="  •  Chưa có dữ liệu", fg=t["sub_fg"])
+            set_widget(self.mid_sub_val_lbl, text="0 phút", fg=t["sub_fg"])
+            set_widget(self.mid_sub_hour_lbl, text="  •  Chưa có dữ liệu", fg=t["sub_fg"])
 
     def _apply_radar_cursor_visuals(self):
         """Đánh dấu giờ đang rê chuột; không rê thì đánh dấu giờ dùng nhiều nhất."""
@@ -2102,7 +2183,7 @@ class ActionDashApp:
             padx=10,
             pady=4,
             cursor="hand2",
-            command=lambda: prompt_export_excel(self.root, self.db),
+            command=self._export_excel,
         )
         self.export_btn.pack(side="right", padx=(0, 6))
 
@@ -2381,7 +2462,7 @@ class ActionDashApp:
         self.list_container.pack_propagate(False)
 
         self.app_canvas = tk.Canvas(self.list_container, highlightthickness=0, cursor="hand2")
-        self.app_scrollbar = ttk.Scrollbar(self.list_container, orient="vertical", command=self.app_canvas.yview)
+        self.app_scrollbar = ttk.Scrollbar(self.list_container, orient="vertical", command=self._scroll_app_list)
         self.app_canvas.configure(yscrollcommand=self.app_scrollbar.set)
 
         self.app_scrollbar.pack(side="right", fill="y")
@@ -2560,13 +2641,21 @@ class ActionDashApp:
             can_scroll_list = (last - first) < 0.999
             if can_scroll_list:
                 if (delta_units < 0 and first > 0.001) or (delta_units > 0 and last < 0.999):
-                    self.app_canvas.yview_scroll(delta_units, "units")
+                    self._scroll_app_list("scroll", delta_units, "units")
                     return
 
         # Cuộn khung trang chính
         m_first, m_last = self.main_canvas.yview()
         if (m_last - m_first) < 0.999:
             self.main_canvas.yview_scroll(delta_units, "units")
+
+    def _scroll_app_list(self, *args):
+        """Cuộn danh sách rồi vẽ ngay các dòng vừa lộ ra, để không có khoảnh khắc nào bị trống."""
+        self.app_canvas.yview(*args)
+        top = self.app_canvas.canvasy(0)
+        bottom = top + self.app_canvas.winfo_height()
+        if self.list_hitboxes and (top - 4 < self._list_drawn[0] or bottom + 4 > self._list_drawn[1]):
+            self._draw_app_list(self._list_progress)
 
     def _hit_test_app_list(self, canvas_y: float):
         for item in self.list_hitboxes:
@@ -2786,13 +2875,13 @@ class ActionDashApp:
         if recent_weeks:
             first = datetime.strptime(recent_weeks[0][1], "%Y-%m-%d")
             last = datetime.strptime(recent_weeks[-1][1], "%Y-%m-%d") + timedelta(days=6)
-            self.week_title.config(text="7 tuần gần nhất" if recent_weeks[-1][0] == 0 else "7 tuần trước đó")
-            self.week_sub_lbl.config(text=f"{first:%d/%m} - {last:%d/%m} • Bấm cột để xem tuần")
+            set_widget(self.week_title, text="7 tuần gần nhất" if recent_weeks[-1][0] == 0 else "7 tuần trước đó")
+            set_widget(self.week_sub_lbl, text=f"{first:%d/%m} - {last:%d/%m} • Bấm cột để xem tuần")
         else:
-            self.week_title.config(text=f"{week_prefix} (T2 - CN)")
-            self.week_sub_lbl.config(text=f"{monday.strftime('%d/%m')} - {sunday.strftime('%d/%m')} • Bấm cột để xem ngày")
+            set_widget(self.week_title, text=f"{week_prefix} (T2 - CN)")
+            set_widget(self.week_sub_lbl, text=f"{monday.strftime('%d/%m')} - {sunday.strftime('%d/%m')} • Bấm cột để xem ngày")
         newest_shown = recent_weeks[-1][0] if recent_weeks and unselected else self.week_offset
-        self.next_week_btn.config(state="disabled" if newest_shown >= 0 else "normal")
+        set_widget(self.next_week_btn, state="disabled" if newest_shown >= 0 else "normal")
 
         max_kpi_sub = 38 if self._layout_mode != "wide" else 34
         max_kpi_val = 24 if self._layout_mode != "wide" else 20
@@ -2803,22 +2892,22 @@ class ActionDashApp:
         overall_peak_hour = max(overall_hourly_map, key=overall_hourly_map.get)
         overall_peak_sec = overall_hourly_map[overall_peak_hour]
         if overall_peak_sec > 0:
-            self.cards[2][2].config(text=f"{overall_peak_hour:02d}:00 - {overall_peak_hour + 1:02d}:00")
-            self.cards[2][3].config(text=truncate_text(f"{format_vn_natural(overall_peak_sec)} ({format_vn_hour_name(overall_peak_hour)})", max_kpi_sub))
+            set_widget(self.cards[2][2], text=f"{overall_peak_hour:02d}:00 - {overall_peak_hour + 1:02d}:00")
+            set_widget(self.cards[2][3], text=truncate_text(f"{format_vn_natural(overall_peak_sec)} ({format_vn_hour_name(overall_peak_hour)})", max_kpi_sub))
         else:
-            self.cards[2][2].config(text="--:--")
-            self.cards[2][3].config(text=no_data_note)
+            set_widget(self.cards[2][2], text="--:--")
+            set_widget(self.cards[2][3], text=no_data_note)
 
         if daily_items and total_day_sec > 0:
             top_item = daily_items[0]
             top_pct = top_item["seconds"] / total_day_sec * 100
-            self.cards[3][1].config(text=f"DÙNG NHIỀU NHẤT ({top_tag})")
-            self.cards[3][2].config(text=truncate_text(top_item["name"], max_kpi_val))
-            self.cards[3][3].config(text=truncate_text(f"{format_vn_natural(top_item['seconds'])} ({top_pct:.0f}%) • {top_item['category']}", max_kpi_sub))
+            set_widget(self.cards[3][1], text=f"DÙNG NHIỀU NHẤT ({top_tag})")
+            set_widget(self.cards[3][2], text=truncate_text(top_item["name"], max_kpi_val))
+            set_widget(self.cards[3][3], text=truncate_text(f"{format_vn_natural(top_item['seconds'])} ({top_pct:.0f}%) • {top_item['category']}", max_kpi_sub))
         else:
-            self.cards[3][1].config(text=f"DÙNG NHIỀU NHẤT ({top_tag})")
-            self.cards[3][2].config(text="Chưa có")
-            self.cards[3][3].config(text="Không có hoạt động" if unselected else "Không có hoạt động trong ngày")
+            set_widget(self.cards[3][1], text=f"DÙNG NHIỀU NHẤT ({top_tag})")
+            set_widget(self.cards[3][2], text="Chưa có")
+            set_widget(self.cards[3][3], text="Không có hoạt động" if unselected else "Không có hoạt động trong ngày")
 
         # 2. Biểu đồ cột Tuần
         shown_bars = ("weeks", recent_weeks[0][1]) if recent_weeks else ("days", monday)
@@ -2934,8 +3023,7 @@ class ActionDashApp:
             )
         for (_, *labels), (title, value, sub) in zip(self.cards, texts):
             for label, text in zip(labels, (title, value, truncate_text(sub, max_sub))):
-                if label.cget("text") != text:  # Chữ không đổi thì không vẽ lại, tránh nháy
-                    label.config(text=text)
+                set_widget(label, text=text)
 
     def _week_prefix(self) -> str:
         if self.week_offset == 0:
@@ -2978,21 +3066,23 @@ class ActionDashApp:
             if self.selected_app_exe:
                 h_map = snap["app_hourly_map"]
                 safe_app = truncate_text(self.selected_app_name or self.selected_app_exe, 24)
-                self.mid_title.config(text=f"Theo giờ • {safe_app}{period}")
+                set_widget(self.mid_title, text=f"Theo giờ • {safe_app}{period}")
             else:
                 h_map = snap["radar_hourly_map"]
-                self.mid_title.config(text=f"Tỷ lệ sử dụng theo giờ{period}")
+                set_widget(self.mid_title, text=f"Tỷ lệ sử dụng theo giờ{period}")
 
             peak_hour = max(h_map, key=h_map.get)
             peak_sec = h_map[peak_hour]
             self._draw_hourly_radar_chart(t, h_map, peak_hour, peak_sec, raw_t)
 
-    def _draw_clean_bars(self, fig, ax, t: dict, rows: list, selected, color: str, eased_t: float):
+    def _draw_clean_bars(self, fig, ax, t: dict, rows: list, selected, color: str):
         """Biểu đồ cột tối giản: cột bo tròn, chỉ cột đang chọn hiện số giờ.
 
         Bên trái là các mốc giờ, nét đứt là mức sử dụng trung bình của những cột có dữ liệu.
 
         rows: [(khóa, nhãn dưới cột, số giây)]. selected=None: không chọn cột nào, mọi cột đều sáng.
+        Trả về (hàm grow(tiến độ 0 - 1) để đặt chiều cao cột, các phần chuyển động) nên hiệu ứng không
+        phải dựng lại cả biểu đồ.
         """
         fig.patch.set_facecolor(t["card"])
         ax.set_facecolor(t["card"])
@@ -3000,7 +3090,7 @@ class ActionDashApp:
             old_text.remove()
         if not rows:  # Vừa chọn ứng dụng, dữ liệu tuần chưa tải xong
             ax.axis("off")
-            return
+            return (lambda _progress: None), []
         bottom, top = (0.17 if any("\n" in r[1] for r in rows) else 0.13), 0.90
 
         secs = [r[2] for r in rows]
@@ -3043,16 +3133,19 @@ class ActionDashApp:
         bar_w = 9.0 * x_per_pt
         aspect = y_per_pt / x_per_pt
         min_height = peak * 0.04  # Có dùng dù chỉ 1 phút vẫn thấy một vạch nhỏ; không dùng thì để trống
+        def bar_shape(height):
+            return f"round,pad=0,rounding_size={min(bar_w / 2, height / aspect / 2)}"
+
+        bars, label, label_sec, label_top = [], None, 0, 0
         for x, (key, _label, sec) in enumerate(rows):
             if sec <= 0:
                 continue
             is_selected = key == selected
-            height = max(sec * eased_t, min_height)
-            radius = min(bar_w / 2, height / aspect / 2)
-            ax.add_patch(FancyBboxPatch(
-                (x - bar_w / 2, 0), bar_w, height, boxstyle=f"round,pad=0,rounding_size={radius}",
-                mutation_aspect=aspect, facecolor=color, linewidth=0, alpha=1.0 if is_selected or selected is None else 0.42, zorder=2,
+            bar = ax.add_patch(FancyBboxPatch(
+                (x - bar_w / 2, 0), bar_w, min_height, boxstyle=bar_shape(min_height), mutation_aspect=aspect,
+                facecolor=color, linewidth=0, alpha=1.0 if is_selected or selected is None else 0.42, zorder=2,
             ))
+            bars.append((bar, sec))
             if is_selected:
                 # Giữ dòng số giờ trong khung và nằm trên mọi cột mà nó đi ngang qua
                 label = ax.text(
@@ -3063,13 +3156,24 @@ class ActionDashApp:
                 axis_px = fig.get_size_inches()[0] * fig.dpi * (0.98 - left)
                 half = label.get_window_extent(fig.canvas.get_renderer()).width / axis_px * len(rows) / 2
                 center = min(max(x, half - 0.5), len(rows) - 0.5 - half)
-                covered = [r[2] for i, r in enumerate(rows) if abs(i - center) < half + 0.25]
-                label.set_position((center, max(max(covered + [sec]) * eased_t, min_height) + y_max * 0.035))
-                label.set_text(format_vn_natural(int(round(sec * eased_t))))
+                label.set_x(center)
+                label_sec = sec
+                label_top = max([r[2] for i, r in enumerate(rows) if abs(i - center) < half + 0.25] + [sec])
         for tick_lbl, row in zip(ax.get_xticklabels(), rows):
             if row[0] == selected:
                 tick_lbl.set_color(t["fg"])
                 tick_lbl.set_fontweight("bold")
+
+        def grow(progress: float):
+            for bar, sec in bars:
+                height = max(sec * progress, min_height)
+                bar.set_boxstyle(bar_shape(height))
+                bar.set_height(height)
+            if label is not None:
+                label.set_y(max(label_top * progress, min_height) + y_max * 0.035)
+                label.set_text(format_vn_natural(int(round(label_sec * progress))))
+
+        return grow, [*(bar for bar, _ in bars), ax.spines["bottom"], *([label] if label is not None else [])]
 
     def _progress_for(self, part: str, content, eased_t: float, run_id: float) -> float:
         """Tiến độ hiệu ứng (0 - 1) của một phần: chỉ chạy khi nội dung phần đó đổi (vd. sang tuần khác).
@@ -3082,13 +3186,18 @@ class ActionDashApp:
         return eased_t if self._part_runs[part][1] == run_id else 1.0
 
     def _draw_weekly_bar_chart(self, t: dict, rows: list, eased_t: float, selected):
-        state = (tuple(map(tuple, rows)), eased_t, selected, self.theme_name, tuple(self.fig_week.get_size_inches()))
-        if state == self._week_chart_state:
-            return
-        self._week_chart_state = state
-        self.ax_week.clear()
-        self._draw_clean_bars(self.fig_week, self.ax_week, t, rows, selected, t["accent"], eased_t)
-        self.canvas_week.draw_idle()
+        content = (tuple(map(tuple, rows)), selected, self.theme_name, tuple(self.fig_week.get_size_inches()))
+        shown = self._week_chart_state
+        if shown and shown[0] == content:
+            if shown[1] == eased_t:
+                return
+            grow, moving = shown[2]
+        else:
+            self.ax_week.clear()
+            grow, moving = self._draw_clean_bars(self.fig_week, self.ax_week, t, rows, selected, t["accent"])
+        grow(eased_t)
+        self._week_chart_state = (content, eased_t, (grow, moving))
+        self._show_chart(self.canvas_week, moving, done=eased_t >= 1.0)
 
     def _draw_hourly_radar_chart(self, t: dict, hourly_map: dict, peak_hour: int, peak_sec: int, raw_t: float):
         """Vòng tròn 24 giờ: vòng lưới trong cùng là mức 0, càng dùng nhiều đường càng nhô ra ngoài."""
@@ -3096,15 +3205,21 @@ class ActionDashApp:
         self._radar_peak_hour = peak_hour
         self._radar_peak_sec = peak_sec
 
-        self.fig_mid.clear()
-        self.fig_mid.patch.set_facecolor(t["card"])
-        ax = self.fig_mid.add_subplot(111, projection="polar")
-        self.ax_mid = ax
-        ax.set_facecolor(t["card"])
-
-        ax.set_theta_zero_location("N")
-        ax.set_theta_direction(-1)
-        ax.set_axisbelow("line")  # Lưới nằm trên phần tô màu nhưng dưới đường biểu đồ
+        if raw_t < 0.99:
+            if peak_sec > 0:
+                self._update_radar_subtitle_text(peak_sec, peak_hour)
+            else:
+                self._update_radar_subtitle_text(0, None)
+        look = (self.theme_name, tuple(self.fig_mid.get_size_inches()))
+        content = ("radar", look, tuple(hourly_map[h] for h in range(24)), self.hovered_radar_hour)
+        if self._mid_chart_state and self._mid_chart_state[:2] == (content, raw_t):
+            if raw_t >= 0.99:
+                self._apply_radar_cursor_visuals()
+            return
+        self._mid_chart_state = (content, raw_t)
+        if self._radar_parts is None or self._radar_parts[0] != look:
+            self._radar_parts = (look, *self._build_radar(t))
+        _look, outline, shade, line, moving = self._radar_parts
 
         vals = np.array([hourly_map[h] for h in range(24)], dtype=float)
         radii = RADAR_ZERO_R + (RADAR_PEAK_R - RADAR_ZERO_R) * vals / max(vals.max(), 1.0)
@@ -3130,22 +3245,43 @@ class ActionDashApp:
 
         visible = angles <= raw_t * 2 * np.pi + 1e-9
         vis_angles, vis_radii = angles[visible], curve[visible]
+        shade.set_visible(len(vis_angles) > 1)
+        line.set_data(vis_angles, vis_radii)
         if len(vis_angles) > 1:
-            outline, = ax.fill(
-                np.concatenate(([0.0], vis_angles, [vis_angles[-1]])),
-                np.concatenate(([0.0], vis_radii, [0.0])),
-                facecolor="none", edgecolor="none",
-            )
-            # Màu nhạt ở tâm, đậm dần ra ngoài, chỉ tô trong phần nằm dưới đường biểu đồ
-            # (dùng màu đục đã pha sẵn với màu nền, vì màu trong suốt sẽ lộ các đường ghép)
-            grid_angle, grid_r = np.meshgrid(np.linspace(0, 2 * np.pi, 73), np.linspace(0, 1.0, 11))
-            card, red = np.array(to_rgba(t["card"])), np.array(to_rgba(t["radar"]))
-            shade = ax.pcolormesh(
-                grid_angle, grid_r, grid_r, vmin=0.0, vmax=1.0, shading="gouraud", zorder=0.8,
-                cmap=LinearSegmentedColormap.from_list("radar", [card + (red - card) * 0.05, card + (red - card) * 0.70]),
-            )
+            outline.set_xy(np.column_stack((
+                np.concatenate(([0.0], vis_angles, [vis_angles[-1]])), np.concatenate(([0.0], vis_radii, [0.0])),
+            )))
             shade.set_clip_path(outline)
-            ax.plot(vis_angles, vis_radii, color=t["radar"], linewidth=1.3, solid_joinstyle="round", zorder=4)
+
+        if raw_t >= 0.99:
+            self._apply_radar_cursor_visuals()
+        else:
+            self._radar_cursor_line.set_visible(False)
+            self._radar_cursor_dot.set_visible(False)
+        self._show_chart(self.canvas_mid, moving, done=raw_t >= 0.99)
+
+    def _build_radar(self, t: dict) -> tuple:
+        """Dựng khung của biểu đồ vòng giờ; hiệu ứng và số liệu mới chỉ cập nhật các phần được trả về."""
+        self.fig_mid.clear()
+        self.fig_mid.patch.set_facecolor(t["card"])
+        ax = self.fig_mid.add_subplot(111, projection="polar")
+        self.ax_mid = ax
+        ax.set_facecolor(t["card"])
+
+        ax.set_theta_zero_location("N")
+        ax.set_theta_direction(-1)
+        ax.set_axisbelow("line")  # Lưới nằm trên phần tô màu nhưng dưới đường biểu đồ
+
+        outline, = ax.fill([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], facecolor="none", edgecolor="none")
+        # Màu nhạt ở tâm, đậm dần ra ngoài, chỉ tô trong phần nằm dưới đường biểu đồ
+        # (dùng màu đục đã pha sẵn với màu nền, vì màu trong suốt sẽ lộ các đường ghép)
+        grid_angle, grid_r = np.meshgrid(np.linspace(0, 2 * np.pi, 73), np.linspace(0, 1.0, 11))
+        card, red = np.array(to_rgba(t["card"])), np.array(to_rgba(t["radar"]))
+        shade = ax.pcolormesh(
+            grid_angle, grid_r, grid_r, vmin=0.0, vmax=1.0, shading="gouraud", zorder=0.8,
+            cmap=LinearSegmentedColormap.from_list("radar", [card + (red - card) * 0.05, card + (red - card) * 0.70]),
+        )
+        line, = ax.plot([], [], color=t["radar"], linewidth=1.3, solid_joinstyle="round", zorder=4)
 
         self._radar_cursor_line, = ax.plot(
             [0.0, 0.0],
@@ -3168,13 +3304,6 @@ class ActionDashApp:
             visible=False,
         )
 
-        if raw_t >= 0.99:
-            self._apply_radar_cursor_visuals()
-        elif peak_sec > 0:
-            self._update_radar_subtitle_text(peak_sec, peak_hour)
-        else:
-            self._update_radar_subtitle_text(0, None)
-
         tick_angles = np.linspace(0, 2 * np.pi, 12, endpoint=False)
         tick_labels = [
             "nửa đêm", "2 Sáng", "4 Sáng", "6 Sáng", "8 Sáng", "10 Sáng",
@@ -3192,10 +3321,12 @@ class ActionDashApp:
         ax.spines["polar"].set_linewidth(0.8)
 
         try:
-            self.fig_mid.tight_layout(pad=0.5)
+            for _ in range(3):  # Kích thước nhãn phụ thuộc vị trí, canh vài lần để đứng yên hẳn
+                self.fig_mid.tight_layout(pad=0.5)
         except Exception:
             pass
-        self.canvas_mid.draw_idle()
+        grid_lines = [tick.gridline for axis in (ax.xaxis, ax.yaxis) for tick in axis.get_major_ticks()]
+        return outline, shade, line, [shade, *grid_lines, line]
 
     def _mid_bar_color(self, t: dict) -> str:
         if self.selected_app_exe:
@@ -3214,17 +3345,26 @@ class ActionDashApp:
         bar_col = self._mid_bar_color(t)
         name = truncate_text(self.selected_app_name or self.selected_app_exe or "Tổng thiết bị", 24)
         period = self._period_name() if self._shows_seven_weeks() else "Tuần này"
-        self.mid_title.config(text=f"{period} • {name}")
-        self.mid_sub_val_lbl.config(text=f"{first:%d/%m}-{last:%d/%m}", fg=bar_col)
-        self.mid_sub_hour_lbl.config(text=f"  •  {format_vn_natural(int(total_sec * eased_t))}", fg=t["fg"])
+        set_widget(self.mid_title, text=f"{period} • {name}")
+        set_widget(self.mid_sub_val_lbl, text=f"{first:%d/%m}-{last:%d/%m}", fg=bar_col)
+        set_widget(self.mid_sub_hour_lbl, text=f"  •  {format_vn_natural(int(total_sec * eased_t))}", fg=t["fg"])
 
-        self.fig_mid.clear()
-        self.ax_mid = self.fig_mid.add_subplot(111)
-        self._draw_clean_bars(
-            self.fig_mid, self.ax_mid, t, sum_by_weekday(day_rows),
-            None if snap["unselected"] else self.selected_date, bar_col, eased_t,
-        )
-        self.canvas_mid.draw_idle()
+        bar_rows = sum_by_weekday(day_rows)
+        selected = None if snap["unselected"] else self.selected_date
+        content = ("bars", tuple(map(tuple, bar_rows)), selected, bar_col, self.theme_name, tuple(self.fig_mid.get_size_inches()))
+        shown = self._mid_chart_state
+        if shown and shown[0] == content:
+            if shown[1] == eased_t:
+                return
+            grow, moving = shown[2]
+        else:
+            self._radar_parts = None
+            self.fig_mid.clear()
+            self.ax_mid = self.fig_mid.add_subplot(111)
+            grow, moving = self._draw_clean_bars(self.fig_mid, self.ax_mid, t, bar_rows, selected, bar_col)
+        grow(eased_t)
+        self._mid_chart_state = (content, eased_t, (grow, moving))
+        self._show_chart(self.canvas_mid, moving, done=eased_t >= 1.0)
 
     def _draw_app_donut_chart(
         self,
@@ -3235,198 +3375,169 @@ class ActionDashApp:
         raw_t: float,
         eased_t: float,
     ):
-        self.donut_badge.config(text=badge_text)
-        self.donut_slices_meta = []
+        set_widget(self.donut_badge, text=badge_text)
 
-        self.ax_donut.clear()
-        self.fig_donut.patch.set_facecolor(t["card"])
-        self.ax_donut.set_facecolor(t["card"])
-        self.ax_donut.set_aspect("equal")
-        self.ax_donut.set_xlim(-1.75, 1.75)
-        self.ax_donut.set_ylim(-1.72, 1.56)
-        self.ax_donut.axis("off")
-
-        self.ax_donut.add_patch(Wedge((0, 0), 1.0, 0, 360, width=0.17, facecolor=t["pill"], edgecolor="none"))
-
-        active_callout_meta = None
-
+        slices = []
         if items and total_sec > 0:
             # Xem tổng khi không chọn cột: gộp các mục dưới 4% vào "Khác"; còn lại vẫn là 5%
             show_total = self.snapshot["unselected"] and self.donut_mode == "week"
             min_share_sec = total_sec * (0.04 if show_total else 0.05)
-            major_items = [it for it in items if it["seconds"] >= min_share_sec]
+            for it in items:
+                if it["seconds"] >= min_share_sec:
+                    self._ensure_item_icons(it)
+                    slices.append((it["key"], it["name"], it["seconds"], resolve_visual_brand(it["name"], t), False))
             other_sec = sum(it["seconds"] for it in items if it["seconds"] < min_share_sec)
-
-            slices = []
-            for it in major_items:
-                slices.append({
-                    "exe": it["key"],
-                    "name": it["name"],
-                    "sec": it["seconds"],
-                    "color": resolve_visual_brand(it["name"], t),
-                    "is_other": False,
-                })
             if other_sec > 0:
-                slices.append({
-                    "exe": "__other__",
-                    "name": "Khác",
-                    "sec": other_sec,
-                    "color": t["slices"][-1],
-                    "is_other": True,
-                })
+                slices.append(("__other__", "Khác", other_sec, t["slices"][-1], True))
 
-            sweep_deg = raw_t * 360.0
-            cur_angle = 90.0
-            gap = 1.8 if len(slices) > 1 else 0.0
+        size = tuple(self.fig_donut.get_size_inches())
+        hovered = self.hovered_donut_exe if raw_t >= 0.99 else None
+        icons = [None if sl[4] else self._donut_icon(sl[0]) for sl in slices]
+        content = (self.theme_name, size, tuple(slices), tuple(map(id, icons)), hovered)
+        shown = self._donut_state
+        if shown and shown[0] == content:
+            if shown[1] == (raw_t, eased_t):
+                return
+            sweep = shown[2]
+        else:
+            sweep = self._build_donut(t, slices, icons, total_sec, hovered)
+        callout = sweep(raw_t, eased_t)
+        self._donut_state = (content, (raw_t, eased_t), sweep)
 
-            for sl_idx, sl in enumerate(slices):
-                full_span = (sl["sec"] / total_sec) * 360.0
-                cw_start = 90.0 - cur_angle
-                cw_end = cw_start + full_span
-                mid_angle = cur_angle - full_span / 2.0
-                rad = math.radians(mid_angle)
-                ix = 1.24 * math.cos(rad)
-                iy = 1.22 * math.sin(rad)
+        if callout is not None:
+            pct_str = format_pct_badge(callout["sec"] / total_sec * 100.0)
+            sub_text, sub_color = f"{pct_str}  •  {callout['name']}", callout["color"]
+        elif slices:
+            top_pct = int(round(items[0]["seconds"] / total_sec * 100 * eased_t))
+            sub_text, sub_color = f"{top_pct}%  •  {items[0]['name']}", resolve_visual_brand(items[0]["name"], t)
+        else:
+            sub_text = "0%  •  Chưa có trang web" if self.donut_scope == "web" else "0%  •  Chưa có dữ liệu"
+            sub_color = t["sub_fg"]
+        set_widget(self.donut_sub_lbl, text=truncate_text(sub_text, 34), fg=sub_color)
 
-                is_hovered = (raw_t >= 0.99 and self.hovered_donut_exe == sl["exe"])
-                meta_item = {
-                    "exe": sl["exe"],
-                    "name": sl["name"],
-                    "sec": sl["sec"],
-                    "color": sl["color"],
-                    "is_other": sl["is_other"],
-                    "cw_start": cw_start,
-                    "cw_end": cw_end,
-                    "ix": ix,
-                    "iy": iy,
-                }
-                self.donut_slices_meta.append(meta_item)
+        self.canvas_donut.draw_idle()
 
-                if is_hovered:
-                    active_callout_meta = meta_item
-                elif active_callout_meta is None and self.hovered_donut_exe is None and sl_idx == 0 and raw_t >= 0.99:
-                    active_callout_meta = meta_item
+    def _remove_donut_artists(self):
+        ax = self.ax_donut
+        for artist in [*ax.patches, *ax.lines, *ax.texts, *ax.artists]:
+            artist.remove()
 
-                drawn_so_far = 90.0 - cur_angle
-                avail_sweep = max(0.0, sweep_deg - drawn_so_far)
-                vis_span = min(full_span, avail_sweep)
+    def _build_donut(self, t: dict, slices: list, icons: list, total_sec: int, hovered: str | None):
+        """Dựng các phần của biểu đồ tròn, trả về hàm sweep(raw_t, eased_t) để quét dần khi chạy hiệu ứng.
 
-                if vis_span > gap:
-                    theta_start = cur_angle - gap / 2.0
-                    theta_end = cur_angle - vis_span + gap / 2.0
-                    outer_r = 1.05 if is_hovered else 1.0
-                    ring_w = 0.20 if is_hovered else 0.17
-                    self.ax_donut.add_patch(
-                        Wedge(
-                            (0, 0),
-                            outer_r,
-                            theta_end,
-                            theta_start,
-                            width=ring_w,
-                            facecolor=sl["color"],
-                            edgecolor="none",
-                            linewidth=0.0,
-                        )
+        sweep trả về phần đang được chú thích (đang rê chuột, hoặc phần lớn nhất), hoặc None.
+        """
+        ax = self.ax_donut
+        self._remove_donut_artists()
+        self.fig_donut.patch.set_facecolor(t["card"])
+        ax.set_facecolor(t["card"])
+        ax.set_aspect("equal")
+        ax.set_xlim(-1.75, 1.75)
+        ax.set_ylim(-1.72, 1.56)
+        ax.axis("off")
+        size = tuple(self.fig_donut.get_size_inches())
+        if self._donut_size != size:
+            self._donut_size = size
+            try:
+                self.fig_donut.tight_layout(pad=0.15)
+            except Exception:
+                pass
+        ax.apply_aspect()
+        ax.add_patch(Wedge((0, 0), 1.0, 0, 360, width=0.17, facecolor=t["pill"], edgecolor="none"))
+
+        self.donut_slices_meta = []
+        callout = None
+        parts = []  # (cung tròn, icon hoặc chữ, góc đầu, độ rộng, góc giữa), tính theo chiều kim đồng hồ từ đỉnh
+        gap = 1.8 if len(slices) > 1 else 0.0
+        cw_start = 0.0
+        for (key, name, sec, color, is_other), icon in zip(slices, icons):
+            full_span = sec / total_sec * 360.0
+            cw_mid = cw_start + full_span / 2.0
+            rad = math.radians(90.0 - cw_mid)
+            ix, iy = 1.24 * math.cos(rad), 1.22 * math.sin(rad)
+            is_hovered = hovered == key
+            meta = {
+                "exe": key, "name": name, "sec": sec, "color": color, "is_other": is_other,
+                "cw_start": cw_start, "cw_end": cw_start + full_span, "ix": ix, "iy": iy,
+            }
+            self.donut_slices_meta.append(meta)
+            if is_hovered or (hovered is None and callout is None):
+                callout = meta
+
+            wedge = ax.add_patch(Wedge(
+                (0, 0), 1.05 if is_hovered else 1.0, 0, 1, width=0.20 if is_hovered else 0.17,
+                facecolor=color, edgecolor="none", linewidth=0.0,
+            ))
+            mark = None
+            if full_span >= 12.0 or (is_other and full_span >= 2.0) or is_hovered:
+                if is_other:
+                    mark = ax.text(
+                        ix, iy, "Khác", ha="center", va="center", color=t["fg"] if is_hovered else t["sub_fg"],
+                        fontsize=8.5 if is_hovered else 8.0, fontweight="bold", zorder=6,
                     )
+                elif icon is not None:
+                    # Phần nhỏ (dưới khoảng 6%) thì icon nhỏ theo để không đè lên icon bên cạnh
+                    zoom = (0.58 if is_hovered else 0.50 * min(1.0, full_span / 22.0)) * 36 / icon.shape[0]
+                    mark = ax.add_artist(AnnotationBbox(
+                        OffsetImage(icon, zoom=zoom, interpolation="lanczos", resample=True),
+                        (ix, iy), frameon=False, zorder=6,
+                    ))
+            parts.append((wedge, mark, cw_start, full_span, cw_mid))
+            cw_start += full_span
 
-                if sweep_deg >= (90.0 - mid_angle) and (
-                    full_span >= 12.0 or (sl["is_other"] and full_span >= 2.0) or is_hovered
-                ):
-                    if sl["is_other"]:
-                        self.ax_donut.text(
-                            ix, iy, "Khác",
-                            ha="center", va="center",
-                            color=t["fg"] if is_hovered else t["sub_fg"],
-                            fontsize=8.5 if is_hovered else 8.0,
-                            fontweight="bold",
-                            zorder=6,
-                        )
-                    else:
-                        arr = self.donut_icon_cache.get(sl["exe"])
-                        if arr is not None:
-                            ab = AnnotationBbox(
-                                OffsetImage(
-                                    # Phần nhỏ (dưới khoảng 6%) thì icon nhỏ theo để không đè lên icon bên cạnh
-                                    arr, zoom=(0.58 if is_hovered else 0.50 * min(1.0, full_span / 22.0)) * 36 / arr.shape[0],
-                                    interpolation="lanczos", resample=True,
-                                ),
-                                (ix, iy),
-                                frameon=False,
-                                zorder=6,
-                            )
-                            self.ax_donut.add_artist(ab)
-
-                cur_angle -= full_span
-
-        if active_callout_meta is not None and total_sec > 0:
-            ix = active_callout_meta["ix"]
-            iy = active_callout_meta["iy"]
-            pct_val = (active_callout_meta["sec"] / total_sec) * 100.0
-            pct_str = format_pct_badge(pct_val)
-
-            callout_col = active_callout_meta["color"]
-
-            self.donut_sub_lbl.config(
-                text=truncate_text(f"{pct_str}  •  {active_callout_meta['name']}", 34),
-                fg=callout_col,
-            )
-
-            elbow_x = [ix, ix, ix + 0.16]
-            elbow_y = [iy - 0.14, iy - 0.30, iy - 0.30]
-            self.ax_donut.plot(
-                elbow_x,
-                elbow_y,
-                color=callout_col,
-                linewidth=1.6,
-                solid_capstyle="round",
-                zorder=10,
-            )
-            self.ax_donut.text(
-                ix + 0.19,
-                iy - 0.30,
-                pct_str,
-                ha="left",
-                va="center",
-                color=t["fg"],
-                fontsize=8.5,
-                fontweight="bold",
+        callout_artists = []
+        if callout is not None:
+            ix, iy = callout["ix"], callout["iy"]
+            label = ax.text(
+                ix + 0.19, iy - 0.30, format_pct_badge(callout["sec"] / total_sec * 100.0),
+                ha="left", va="center", color=t["fg"], fontsize=8.5, fontweight="bold",
                 bbox=dict(
-                    boxstyle="round,pad=0.14,rounding_size=0.2",
-                    facecolor=t["card"],
-                    edgecolor=callout_col,
+                    boxstyle="round,pad=0.14,rounding_size=0.2", facecolor=t["card"], edgecolor=callout["color"],
                     linewidth=1.0,
                 ),
                 zorder=11,
             )
-        elif items and total_sec > 0:
-            top_name = items[0]["name"]
-            top_col = resolve_visual_brand(top_name, t)
-            top_pct = int(round(items[0]["seconds"] / total_sec * 100 * eased_t))
-            self.donut_sub_lbl.config(text=truncate_text(f"{top_pct}%  •  {top_name}", 34), fg=top_col)
-        else:
-            empty_msg = "0%  •  Chưa có trang web" if self.donut_scope == "web" else "0%  •  Chưa có dữ liệu"
-            self.donut_sub_lbl.config(text=empty_msg, fg=t["sub_fg"])
-
-        center_txt = "0.0h" if raw_t < 0.03 else format_vn_natural(int(round(total_sec * eased_t)))
-        center_font = 9.5 if len(center_txt) >= 12 else 10.5
-        self.ax_donut.text(
-            0, 0, center_txt,
-            ha="center", va="center", color=t["fg"], fontsize=center_font, fontweight="bold",
-            bbox=dict(boxstyle="round,pad=0.45,rounding_size=0.35", facecolor=t["pill"], edgecolor="none"),
-            zorder=4,
+            # Sát mép phải thì chỉ lùi nhãn vào cho đủ chỗ, vòng tròn đứng yên
+            renderer = self.fig_donut.canvas.get_renderer()
+            label.update_bbox_position_size(renderer)
+            overflow_px = label.get_bbox_patch().get_window_extent(renderer).x1 + 3 - self.fig_donut.bbox.width
+            shift = max(0.0, overflow_px) * 3.5 / ax.bbox.width
+            label.set_x(ix + 0.19 - shift)
+            callout_artists = [label, *ax.plot(
+                [ix, ix, ix + 0.16 - shift], [iy - 0.14, iy - 0.30, iy - 0.30],
+                color=callout["color"], linewidth=1.6, solid_capstyle="round", zorder=10,
+            )]
+        center = ax.text(
+            0, 0, "", ha="center", va="center", color=t["fg"], fontsize=10.5, fontweight="bold",
+            bbox=dict(boxstyle="round,pad=0.45,rounding_size=0.35", facecolor=t["pill"], edgecolor="none"), zorder=4,
         )
 
-        try:
-            self.fig_donut.tight_layout(pad=0.15)
-        except Exception:
-            pass
-        self.canvas_donut.draw_idle()
+        def sweep(raw_t: float, eased_t: float):
+            sweep_deg = raw_t * 360.0
+            for wedge, mark, start, full_span, cw_mid in parts:
+                span = min(full_span, max(0.0, sweep_deg - start))
+                wedge.set_visible(span > gap)
+                if span > gap:
+                    wedge.set_theta1(90.0 - start - span + gap / 2.0)
+                    wedge.set_theta2(90.0 - start - gap / 2.0)
+                if mark is not None:
+                    mark.set_visible(sweep_deg >= cw_mid)
+            for artist in callout_artists:
+                artist.set_visible(raw_t >= 0.99)
+            text = "0.0h" if raw_t < 0.03 else format_vn_natural(int(round(total_sec * eased_t)))
+            center.set_text(text)
+            center.set_fontsize(9.5 if len(text) >= 12 else 10.5)
+            return callout if raw_t >= 0.99 else None
+
+        return sweep
 
     def _draw_app_list(self, eased_t: float):
+        """Vẽ danh sách. Chỉ tạo hình cho các dòng đang nhìn thấy (và lân cận), dù có hàng trăm mục."""
         t = THEMES[self.theme_name]
         c = self.app_canvas
         c.delete("all")
         self.list_hitboxes = []
+        self._list_progress = eased_t
 
         w = max(c.winfo_width(), 420)
         h = max(c.winfo_height(), 180)
@@ -3444,6 +3555,14 @@ class ActionDashApp:
         row_h = 56
         sub_row_h = 44
         cur_y = 0
+
+        # Đặt chiều dài vùng cuộn trước: danh sách ngắn lại thì vị trí cuộn tự lùi về cho đúng
+        open_rows = [len(breakdown_map.get(it["key"], ())) for it in items if it["key"] in self.expanded_apps]
+        total_h = max(h, len(items) * row_h + sum(n * sub_row_h + 8 for n in open_rows if n) + 6)
+        set_widget(c, scrollregion=f"0 0 {w} {total_h}")
+        view_top = c.canvasy(0) - row_h
+        view_bottom = view_top + h + 2 * row_h
+        self._list_drawn = (view_top, view_bottom)
         max_name_chars = max(16, int((w - 220) / 7.5))
 
         for idx, item in enumerate(items):
@@ -3462,6 +3581,16 @@ class ActionDashApp:
             y0 = cur_y
             y1 = y0 + row_h
             self.list_hitboxes.append((y0, y1, "app", idx))
+            cur_y = y1
+            group_bottom = cur_y + len(sub_items) * sub_row_h + 4 if is_expanded else y1
+            if group_bottom < view_top or y0 > view_bottom:
+                if is_expanded:
+                    for s_idx in range(len(sub_items)):
+                        sy0 = cur_y + 3 + s_idx * sub_row_h
+                        self.list_hitboxes.append((sy0, sy0 + sub_row_h, "sub", idx, s_idx))
+                    cur_y = group_bottom + 4
+                continue
+            self._ensure_item_icons(item)
 
             if is_selected:
                 canvas_round_rect(c, 4, y0 + 2, w - 4, y1 - 2, 10, fill=t["row_sel"], outline=t["accent"], width=1)
@@ -3541,13 +3670,10 @@ class ActionDashApp:
                     width=0,
                 )
 
-            cur_y = y1
-
             if is_expanded:
                 parent_total = max(sec, sum(s[2] for s in sub_items), 1)
                 tree_x = 36
                 group_top = cur_y + 2
-                group_bottom = cur_y + len(sub_items) * sub_row_h + 4
 
                 canvas_round_rect(
                     c, 52, group_top, w - 10, group_bottom, 10,
@@ -3558,6 +3684,9 @@ class ActionDashApp:
                     sy0 = cur_y + 3 + s_idx * sub_row_h
                     sy1 = sy0 + sub_row_h
                     self.list_hitboxes.append((sy0, sy1, "sub", idx, s_idx))
+                    if sy1 < view_top or sy0 > view_bottom:
+                        continue
+                    self._ensure_sub_favicon(sub_title)
 
                     is_sub_hover = self.hovered_target == ("sub", idx, s_idx)
                     if is_sub_hover:
@@ -3643,16 +3772,13 @@ class ActionDashApp:
 
                 cur_y = group_bottom + 4
 
-        total_h = max(h, cur_y + 6)
-        c.configure(scrollregion=(0, 0, w, total_h))
-
     def _toggle_focus_quick(self):
         self.focus_manager.toggle_enabled()
         self._update_focus_btn_style()
 
     def _update_focus_btn_style(self):
         if threading.current_thread() is not threading.main_thread():
-            self.root.after(0, self._update_focus_btn_style)
+            self._post(self._update_focus_btn_style)
             return
         if not hasattr(self, "focus_toggle_btn"):
             return
@@ -3703,7 +3829,7 @@ class ActionDashApp:
             self.request_data_load(animate=False, force_refresh=True)
 
     def _schedule_limit_alert(self, app_name: str, exe_name: str, used_min: int, limit_min: int):
-        self.root.after(0, lambda: self._show_limit_popup(app_name, used_min, limit_min))
+        self._post(lambda: self._show_limit_popup(app_name, used_min, limit_min))
 
     def _show_limit_popup(self, app_name: str, used_min: int, limit_min: int):
         old_win = getattr(self, "_active_limit_popup", None)
@@ -3721,12 +3847,6 @@ class ActionDashApp:
         popup.resizable(False, False)
         popup.attributes("-topmost", True)
 
-        w, h = 420, 210
-        sw = popup.winfo_screenwidth()
-        sh = popup.winfo_screenheight()
-        x = (sw - w) // 2
-        y = (sh - h) // 2
-        popup.geometry(f"{w}x{h}+{x}+{y}")
         dialogs.style_titlebar(popup)
 
         wrap = tk.Frame(popup, bg=t["card"], highlightbackground=t["danger"], highlightthickness=2, padx=18, pady=14)
@@ -3790,6 +3910,10 @@ class ActionDashApp:
         )
         ok_btn.pack(side="right")
 
+        popup.update_idletasks()
+        w, h = max(420, popup.winfo_reqwidth()), max(210, popup.winfo_reqheight())
+        popup.geometry(f"{w}x{h}+{(popup.winfo_screenwidth() - w) // 2}+{(popup.winfo_screenheight() - h) // 2}")
+
         popup.protocol("WM_DELETE_WINDOW", close_popup)
         popup.bind("<Return>", lambda _e: close_popup())
         popup.bind("<Escape>", lambda _e: close_popup())
@@ -3808,6 +3932,12 @@ class ActionDashApp:
         popup.after(1000, lambda: countdown(5))
 
     def _auto_refresh(self):
+        try:
+            self._refresh_tick()
+        finally:
+            self.root.after(5000, self._auto_refresh)  # Một lần lỗi không được làm dừng hẳn việc làm mới
+
+    def _refresh_tick(self):
         self._bg_tick_counter += 1
         t_obj = getattr(self.tracker, "_thread", None)
         if self.tracker.running and (t_obj is None or not t_obj.is_alive()):
@@ -3826,8 +3956,6 @@ class ActionDashApp:
                 )
                 if not self._is_animating and not self._is_mid_animating and not self._is_donut_animating:
                     self.request_data_load(animate=False, force_refresh=False)
-
-        self.root.after(5000, self._auto_refresh)
 
 
 if __name__ == "__main__":
@@ -3850,5 +3978,6 @@ if __name__ == "__main__":
         if "--minimized" in sys.argv:
             app.hide_to_tray()
         root.mainloop()
+        app.shutdown()
     except Exception:
         _log_boot_crash("BOOT", traceback.format_exc())

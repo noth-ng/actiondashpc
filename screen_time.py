@@ -689,6 +689,9 @@ def parse_window_detail(
 
 
 class ScreenTimeTracker:
+    BROWSER_CACHE_SEC = 4.0  # Tab không đổi tiêu đề thì chỉ đọc lại địa chỉ sau chừng này giây
+    AUDIO_CACHE_SEC = 5.0
+
     def __init__(
         self,
         db,
@@ -710,6 +713,10 @@ class ScreenTimeTracker:
         self._private_seconds: dict[str, int] = {}
         self._last_err_log_ts: float = 0.0
         self._close_request_ts: dict[int, float] = {}  # hwnd -> lần gần nhất đã yêu cầu đóng
+        self._browser_cache: tuple | None = None  # (cửa sổ + tiêu đề, lúc đọc, địa chỉ, có ẩn danh không)
+        self._no_url_key: tuple | None = None
+        self._private_windows: set[tuple[int, int]] = set()  # (hwnd, pid): đã mở ẩn danh thì luôn là ẩn danh
+        self._audio_cache = (float("-inf"), False)
 
     def is_alive(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
@@ -884,6 +891,34 @@ class ScreenTimeTracker:
     def stop(self):
         self.running = False
 
+    def _read_browser_window(self, hwnd: int, pid: int, raw_title: str) -> tuple[str | None, bool]:
+        """(địa chỉ trang, có phải cửa sổ ẩn danh). Hỏi trình duyệt khá tốn CPU nên nhớ lại trong vài giây.
+
+        Đang trong giờ tập trung hoặc có đặt giới hạn thì luôn đọc mới, để không đóng nhầm tab.
+        """
+        key, now_ts = (hwnd, pid, raw_title), time.monotonic()
+        cached = self._browser_cache
+        if cached and cached[0] == key and now_ts - cached[1] < self.BROWSER_CACHE_SEC:
+            focusing = self.focus_manager is not None and self.focus_manager.get_active_schedule() is not None
+            if not focusing and not self.db.get_all_limits():
+                return cached[2], cached[3]
+
+        url = get_browser_url(hwnd)
+        is_private = (hwnd, pid) in self._private_windows
+        if not is_private and is_private_window(hwnd, raw_title):
+            is_private = True
+            self._private_windows = {w for w in self._private_windows if win32gui.IsWindow(w[0])} | {(hwnd, pid)}
+        # Không đọc được địa chỉ (vd. trình duyệt vừa mở) thì giây sau thử lại một lần nữa rồi mới nhớ
+        self._browser_cache = (key, now_ts, url, is_private) if url or self._no_url_key == key else None
+        self._no_url_key = None if url else key
+        return url, is_private
+
+    def _is_audio_playing(self) -> bool:
+        now_ts = time.monotonic()
+        if now_ts - self._audio_cache[0] >= self.AUDIO_CACHE_SEC:
+            self._audio_cache = (now_ts, is_system_audio_playing())
+        return self._audio_cache[1]
+
     def _get_active_window_info(self):
         try:
             hwnd = win32gui.GetForegroundWindow()
@@ -910,11 +945,13 @@ class ScreenTimeTracker:
                 app_name = stem[:1].upper() + stem[1:] if stem else exe_name
                 category = "Ứng dụng"
 
-            browser_url = get_browser_url(hwnd) if exe_low in BROWSER_EXES else None
+            browser_url, is_private = None, False
+            if exe_low in BROWSER_EXES:
+                browser_url, is_private = self._read_browser_window(hwnd, pid, raw_title)
             sub_title, sub_category = parse_window_detail(
                 exe_name, app_name, raw_title, browser_url=browser_url
             )
-            if exe_low in BROWSER_EXES and is_private_window(hwnd, raw_title):
+            if is_private:
                 sub_title = (sub_title or "Tab mới") + PRIVATE_SITE_SUFFIX
             return exe_name, app_name, category, exe_path, sub_title, sub_category, raw_title, browser_url, hwnd
         except Exception:
@@ -974,7 +1011,7 @@ class ScreenTimeTracker:
 
                     media_active = False
                     if get_idle_seconds() >= self.idle_threshold:
-                        if is_system_audio_playing():
+                        if self._is_audio_playing():
                             media_active = True
                         else:
                             self.current_app = "Đang tạm dừng (Không thao tác)"

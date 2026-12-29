@@ -1,3 +1,4 @@
+from contextlib import closing
 from io import BytesIO
 import json
 import math
@@ -224,7 +225,7 @@ def _find_exe_on_system(exe_name: str) -> str | None:
     db_path = os.path.join(_get_app_base_dir(), "usage_log.db")
     if os.path.exists(db_path):
         try:
-            with sqlite3.connect(db_path, timeout=1.0) as conn:
+            with closing(sqlite3.connect(db_path, timeout=1.0)) as conn:
                 cur = conn.execute(
                     "SELECT exe_path FROM app_paths WHERE LOWER(exe_name) = ? LIMIT 1",
                     (exe_low,),
@@ -528,6 +529,8 @@ class FocusModeManager:
         for s in self.schedules:
             s.setdefault("id", f"sched_{uuid.uuid4().hex[:8]}")
             s.setdefault("name", "Phiên tập trung")
+            days = s.get("days")
+            s["days"] = [d for d in days if isinstance(d, int)] if isinstance(days, list) else []
         raw_apps = data.get("allowed_apps", [])
         raw_webs = data.get("allowed_webs", [])
         raw_app_labels = data.get("app_labels", {})
@@ -626,17 +629,15 @@ class FocusModeManager:
         self.save()
 
     def _sync_focus_with_pomo_phase(self):
-        if self.pomo_phase == "focus" and self.pomo_running:
+        if self.pomo_running and self.pomo_phase != "idle":
             if self._pomo_prev_enabled is None:
                 self._pomo_prev_enabled = self.enabled
-            self.enabled = True
-        elif self.pomo_phase in ("short_break", "long_break"):
-            # Tạm mở khóa trong giờ nghỉ giải lao để người dùng thư giãn
-            self.enabled = False
-        elif self.pomo_phase == "idle":
-            if self._pomo_prev_enabled is not None:
-                self.enabled = self._pomo_prev_enabled
-                self._pomo_prev_enabled = None
+            # Hết hiệp thì tạm mở khóa trong giờ nghỉ giải lao để người dùng thư giãn
+            self.enabled = self.pomo_phase == "focus"
+        elif self._pomo_prev_enabled is not None:
+            # Đã dừng hoặc đang tạm dừng: trả lại lựa chọn Focus Mode của người dùng
+            self.enabled = self._pomo_prev_enabled
+            self._pomo_prev_enabled = None
 
     def start_or_resume_pomo(self):
         if self.pomo_phase == "idle":
@@ -664,6 +665,7 @@ class FocusModeManager:
             except Exception:
                 pass
             self._pomo_after_id = None
+        self._sync_focus_with_pomo_phase()
         self._notify_state_changed()
 
     def stop_pomo(self):
@@ -1729,7 +1731,12 @@ class FocusModeWindow(tk.Toplevel):
             f_m = int(self.pomo_focus_var.get())
             s_m = int(self.pomo_short_var.get())
             l_m = int(self.pomo_long_var.get())
-            self.focus_manager.update_pomo_durations(f_m, s_m, l_m)
+            fm = self.focus_manager
+            fm.update_pomo_durations(f_m, s_m, l_m)
+            # Số quá lớn hoặc quá nhỏ được đưa về mức cho phép: hiện lại đúng số đã lưu
+            self.pomo_focus_var.set(str(fm.pomo_focus_min))
+            self.pomo_short_var.set(str(fm.pomo_short_min))
+            self.pomo_long_var.set(str(fm.pomo_long_min))
             self._refresh_pomodoro_ui()
         except ValueError:
             dialogs.showerror("Sai giá trị", "Số phút Pomodoro phải là số nguyên hợp lệ.", parent=self)
@@ -1758,7 +1765,7 @@ class FocusModeWindow(tk.Toplevel):
             b_name = "Nghỉ dài" if fm.pomo_phase == "long_break" else "Nghỉ ngắn"
             self.pomo_clock_lbl.configure(text=f"☕ {t_str}", fg="#38BDF8")
             self.pomo_phase_lbl.configure(
-                text=f"{b_name} • Đã tạm mở khóa tự do",
+                text=f"{b_name} • {'Đã tạm mở khóa tự do' if fm.pomo_running else 'Đang tạm dừng'}",
                 fg="#38BDF8",
             )
         else:
@@ -2012,6 +2019,8 @@ class FocusModeWindow(tk.Toplevel):
             clean_web = re.sub(r"^https?://", "", low).strip("/")
             if clean_web.startswith("www."):
                 clean_web = clean_web[4:]
+            if not clean_web:
+                return
             if clean_web not in self.focus_manager.allowed_webs:
                 self.focus_manager.allowed_webs.append(clean_web)
             self.focus_manager.web_labels[clean_web] = raw
@@ -2027,8 +2036,8 @@ class FocusModeWindow(tk.Toplevel):
             else:
                 self.focus_manager.allowed_webs = [w for w in self.focus_manager.allowed_webs if w != key]
             self.focus_manager.save()
-            if self._wl_selected_idx >= len(self._wl_items) - 1:
-                self._wl_selected_idx = len(self._wl_items) - 2
+            if self._wl_selected_idx > idx or self._wl_selected_idx >= len(self._wl_items) - 1:
+                self._wl_selected_idx -= 1  # Vẫn chọn đúng mục cũ sau khi các dòng dồn lên
             self._refresh_whitelist()
 
     def _remove_selected_wl(self):

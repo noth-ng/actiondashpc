@@ -2,7 +2,6 @@
 import ctypes
 import functools
 import tkinter as tk
-from tkinter import font as tkfont
 
 from PIL import Image, ImageColor, ImageDraw, ImageTk
 
@@ -56,14 +55,18 @@ class RoundButton(tk.Label):
         options = {**(cnf or {}), **kw}
         if not options:
             return super().configure()
+        before = dict(self._opts)
         for name in self._IGNORED:
             options.pop(name, None)
         for name in self._OWN:
             if name in options:
                 self._opts["bg" if name == "background" else name] = options.pop(name)
+        # Giao diện đặt lại màu nút ở từng khung hình: không có gì đổi thì khỏi vẽ lại
+        options = {k: v for k, v in options.items() if str(super(RoundButton, self).cget(k)) != str(v)}
         if options:
             super().configure(**options)
-        self._render()
+        if options or self._opts != before or self._shown is None:
+            self._render()
 
     config = configure
 
@@ -86,10 +89,11 @@ class RoundButton(tk.Label):
         self._render()
 
     def _render(self):
-        text, font_spec = super().cget("text"), str(super().cget("font"))
-        font = tkfont.Font(root=self, font=font_spec)
-        need_w = font.measure(text) + 2 * int(self._opts["padx"]) + 4
-        need_h = font.metrics("linespace") + 2 * int(self._opts["pady"]) + 2
+        text, font_spec = str(super().cget("text")), str(super().cget("font"))
+        text_w = self.tk.getint(self.tk.call("font", "measure", font_spec, "-displayof", self._w, text))
+        text_h = self.tk.getint(self.tk.call("font", "metrics", font_spec, "-displayof", self._w, "-linespace"))
+        need_w = text_w + 2 * int(self._opts["padx"]) + 4
+        need_h = text_h + 2 * int(self._opts["pady"]) + 2
         # Nút được kéo giãn (fill="x") thì ảnh nền phải rộng theo kích thước thật
         w = self.winfo_width() if self.winfo_width() > 1 else need_w
         h = self.winfo_height() if self.winfo_height() > 1 else need_h
