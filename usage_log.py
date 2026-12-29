@@ -455,14 +455,20 @@ class UsageDatabase:
             ).fetchall()
         return [(str(r[1]), int(r[2])) for r in rows if str(r[0]).lower() in exe_names]
 
-    def get_web_hourly_rows(self, date_str: str, end_date: str | None = None) -> list[tuple[int, str, int]]:
-        """Các dòng (giờ, tên trang, giây) của mọi trình duyệt trong ngày, hoặc từ date_str đến hết end_date."""
+    def get_site_hour_sources(self, date_str: str, end_date: str) -> tuple[list, list, list]:
+        """Số liệu để tính giờ dùng của từng trang web, đọc cùng một lúc để ba phần luôn khớp nhau.
+
+        Trả về (ngày, exe, trang, giây), (ngày, giờ, exe, trang, giây) và (ngày, giờ, exe, giây).
+        """
         with self._lock:
-            rows = self.conn.execute(
-                "SELECT hour, sub_title, seconds FROM web_hourly_usage WHERE date BETWEEN ? AND ?",
-                (date_str, end_date or date_str),
-            ).fetchall()
-        return [(int(r[0]), str(r[1]), int(r[2] or 0)) for r in rows]
+            return tuple(
+                self.conn.execute(f"SELECT {cols} FROM {table} WHERE date BETWEEN ? AND ?", (date_str, end_date)).fetchall()
+                for cols, table in (
+                    ("date, exe_name, sub_title, seconds", "window_usage"),
+                    ("date, hour, exe_name, sub_title, seconds", "web_hourly_usage"),
+                    ("date, hour, exe_name, seconds", "hourly_usage"),
+                )
+            )
 
     def get_daily_summary(self, date_str: str) -> list[tuple]:
         with self._lock:

@@ -669,15 +669,58 @@ def sync_autostart_path():
         pass
 
 
-def get_item_hourly_map(db, date_str: str, item_key: str, end_date: str | None = None) -> dict[int, int]:
-    """Phân bổ theo giờ của một mục; trang web lấy số liệu của chính trang đó."""
+def get_item_hourly_map(
+    db, date_str: str, item_key: str, end_date: str | None = None
+) -> tuple[dict[int, int], bool]:
+    """Phân bổ theo giờ của một mục, kèm cờ cho biết có phần nào là ước tính hay không.
+
+    Trước 28/12/2026 app chỉ lưu tổng mỗi ngày của từng trang web. Phần chưa có giờ được chia theo
+    các khung giờ trình duyệt đã chạy hôm đó (trừ đi phần đã biết là của trang nào).
+    """
     if not item_key.startswith("web::"):
-        return db.get_hourly_distribution(date_str, item_key, end_date)
+        return db.get_hourly_distribution(date_str, item_key, end_date), False
+
+    def is_item(title: str) -> bool:
+        return f"web::{site_display_name(title)[0].lower()}" == item_key
+
     result = {h: 0 for h in range(24)}
-    for hour, raw_title, sec in db.get_web_hourly_rows(date_str, end_date):
-        if f"web::{site_display_name(raw_title)[0].lower()}" == item_key and 0 <= hour <= 23:
+    day_rows, site_rows, browser_rows = db.get_site_hour_sources(date_str, end_date or date_str)
+
+    missing: dict[tuple[str, str], int] = {}  # (ngày, trình duyệt) -> số giây chưa biết thuộc giờ nào
+    for day, exe, title, sec in day_rows:
+        if is_browser_app(exe, "") and is_item(title):
+            missing[(day, exe)] = missing.get((day, exe), 0) + int(sec or 0)
+
+    free: dict[tuple[str, str], dict[int, int]] = {}  # Giờ trình duyệt chạy mà chưa rõ của trang nào
+    for day, hour, exe, sec in browser_rows:
+        if (day, exe) in missing and 0 <= hour <= 23:
+            free.setdefault((day, exe), {})[hour] = int(sec or 0)
+
+    for day, hour, exe, title, sec in site_rows:
+        if not 0 <= hour <= 23:
+            continue
+        hours = free.get((day, exe))
+        if hours and hour in hours:
+            hours[hour] -= sec
+        if is_item(title):
             result[hour] += sec
-    return result
+            if (day, exe) in missing:
+                missing[(day, exe)] -= sec
+
+    estimated = False
+    for day_exe, sec in missing.items():
+        hours = {h: v for h, v in sorted(free.get(day_exe, {}).items()) if v > 0}
+        total_free = sum(hours.values())
+        if sec <= 0 or not total_free:
+            continue
+        estimated = True
+        seen = given = 0
+        for hour, room in hours.items():
+            seen += room
+            upto = round(sec * seen / total_free)  # Làm tròn dồn để tổng các giờ đúng bằng tổng của ngày
+            result[hour] += upto - given
+            given = upto
+    return result, estimated
 
 
 class ActionDashApp:
@@ -1297,10 +1340,10 @@ class ActionDashApp:
                     if show_weeks
                     else overall_hourly_map
                 )
-                app_hourly_map = (
+                app_hourly_map, app_hourly_estimated = (
                     get_item_hourly_map(self.db, radar_range[0], app_exe, radar_range[1])
                     if app_exe
-                    else radar_hourly_map
+                    else (radar_hourly_map, False)
                 )
 
                 app_week_rows = []
@@ -1327,6 +1370,7 @@ class ActionDashApp:
                     "radar_range": radar_range,
                     "radar_hourly_map": radar_hourly_map,
                     "app_hourly_map": app_hourly_map,
+                    "app_hourly_estimated": app_hourly_estimated,
                     "app_week_rows": app_week_rows,
                 }
 
@@ -1685,10 +1729,10 @@ class ActionDashApp:
 
         def worker():
             try:
-                app_hourly = (
+                app_hourly, estimated = (
                     get_item_hourly_map(self.db, radar_range[0], app_exe, radar_range[1])
                     if app_exe
-                    else radar_hourly_map
+                    else (radar_hourly_map, False)
                 )
 
                 app_week = []
@@ -1708,6 +1752,7 @@ class ActionDashApp:
                         self._load_selected_app_only(animate_mid)
                         return
                     self.snapshot["app_hourly_map"] = app_hourly
+                    self.snapshot["app_hourly_estimated"] = estimated
                     self.snapshot["app_week_rows"] = app_week
                     if animate_mid:
                         self._start_mid_animation()
@@ -1725,13 +1770,12 @@ class ActionDashApp:
         t = THEMES[self.theme_name]
         if hour is not None:
             self.mid_sub_val_lbl.config(text=format_vn_natural(sec), fg=t["radar"])
-            self.mid_sub_hour_lbl.config(text=f"  •  {format_vn_hour_name(hour)}", fg=t["fg"])
+            is_estimated = self.selected_app_exe and self.snapshot and self.snapshot["app_hourly_estimated"]
+            note = " (ước tính)" if is_estimated else ""
+            self.mid_sub_hour_lbl.config(text=f"  •  {format_vn_hour_name(hour)}{note}", fg=t["fg"])
         else:
             self.mid_sub_val_lbl.config(text="0 phút", fg=t["sub_fg"])
-            # Giờ của từng trang web chỉ được lưu từ phiên bản này, ngày cũ không có số liệu
-            is_web = (self.selected_app_exe or "").startswith("web::")
-            msg = "Chưa có số liệu theo giờ cho web này" if is_web else "Chưa có dữ liệu"
-            self.mid_sub_hour_lbl.config(text=f"  •  {msg}", fg=t["sub_fg"])
+            self.mid_sub_hour_lbl.config(text="  •  Chưa có dữ liệu", fg=t["sub_fg"])
 
     def _apply_radar_cursor_visuals(self):
         if self._radar_cursor_line is None or self._radar_cursor_dot is None:
