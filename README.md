@@ -6,6 +6,7 @@
 
 - **Thống kê theo ngày và theo tuần** cho từng ứng dụng và trang web, kèm biểu đồ theo giờ.
 - **Biểu đồ 7 tuần gần nhất:** bấm nút **Hôm nay ▾** và chọn **Tuần này**, mỗi cột là tổng thời gian của một tuần.
+- **Xem tổng:** bấm lại vào cột đang chọn để bỏ chọn, mọi phần sẽ hiện tổng của cả tuần (hoặc cả 7 tuần gần nhất).
 - **Giới hạn thời gian mỗi ngày** cho ứng dụng hoặc trang web. Khi hết giờ, app cảnh báo và yêu cầu đóng.
 - **Focus Mode:** đặt lịch tập trung, chỉ cho phép ứng dụng và trang web trong danh sách trắng.
 - **Pomodoro** đồng bộ với Focus Mode, có đồng hồ nổi.
