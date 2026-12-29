@@ -78,4 +78,3 @@ Khi khôi phục:
 | `icons.py` | Lấy biểu tượng ứng dụng và trang web |
 | `rounded.py` | Nút, khung và hình vẽ bo góc |
 | `brand_colors.py` | Màu theo thương hiệu |
-| `fix_old_data.py` | Công cụ gộp tên trang web trong dữ liệu cũ |
