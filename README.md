@@ -54,7 +54,8 @@ Trong tệp `.zip` có:
 
 Khi khôi phục:
 
-- Ngày chưa có trên máy mới được thêm nguyên vẹn. Ngày có ở cả hai máy thì giữ bên có nhiều thời gian hơn, không cộng dồn.
+- Dữ liệu được gộp theo từng ứng dụng của từng ngày. Ứng dụng có ở cả hai máy trong cùng một ngày thì giữ bên có nhiều thời gian hơn, không cộng dồn; ứng dụng chỉ có trên máy mới được giữ nguyên.
+- Giới hạn thời gian đang đặt trên máy mới được giữ nguyên, chỉ thêm những giới hạn chưa có.
 - Dữ liệu đang có trên máy được sao lưu vào thư mục `backups` trước khi thay đổi.
 - Trạng thái bật/tắt Focus Mode của máy mới được giữ nguyên.
 
@@ -79,3 +80,4 @@ Khi khôi phục:
 | `icons.py` | Lấy biểu tượng ứng dụng và trang web |
 | `rounded.py` | Nút, khung và hình vẽ bo góc |
 | `brand_colors.py` | Màu theo thương hiệu |
+| `tests/` | Test sao lưu, khôi phục và gộp dữ liệu, chạy bằng `python -m unittest discover tests` |

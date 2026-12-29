@@ -179,26 +179,35 @@ def _merge_database(db, src_path: str) -> dict:
             if "site_hosts" in tables else []
         )
 
-    src_totals: dict[str, int] = {}
-    for row in data["daily_usage"]:
-        src_totals[row[0]] = src_totals.get(row[0], 0) + row[-1]
-
     with db._lock:
         try:
-            cur_totals = dict(db.conn.execute("SELECT date, SUM(seconds) FROM daily_usage GROUP BY date"))
-            # Lấy nguyên cả ngày thay vì cộng dồn: khôi phục nhiều lần cũng không bị nhân đôi.
-            # Ngày có ở cả hai nơi thì giữ bên có nhiều thời gian hơn.
-            take = {d for d, sec in src_totals.items() if sec > (cur_totals.get(d) or 0)}
+            current = {
+                (d, exe): sec for d, exe, sec in db.conn.execute("SELECT date, exe_name, seconds FROM daily_usage")
+            }
+            # Xét từng ứng dụng của từng ngày và giữ bên có nhiều thời gian hơn. Không cộng dồn, nên khôi phục
+            # nhiều lần cũng không bị nhân đôi; ứng dụng chỉ có trên máy này thì không bị đụng tới.
+            take = {(d, exe) for d, exe, *_, sec in data["daily_usage"] if sec > current.get((d, exe), 0)}
             for table, cols in DAY_TABLES.items():
-                db.conn.executemany(f"DELETE FROM {table} WHERE date = ?", [(d,) for d in take])
-                names = ", ".join(c for c, _ in cols)
-                marks = ", ".join("?" for _ in cols)
+                names = [c for c, _ in cols]
+                exe_at = names.index("exe_name")
+                rows = [r for r in data[table] if (r[0], r[exe_at]) in take]
+                # Bản cũ có thể thiếu bảng chi tiết: khi đó giữ phần chi tiết đang có thay vì xóa trắng
                 db.conn.executemany(
-                    f"INSERT OR REPLACE INTO {table} ({names}) VALUES ({marks})",
-                    [r for r in data[table] if r[0] in take],
+                    f"DELETE FROM {table} WHERE date = ? AND exe_name = ?", list({(r[0], r[exe_at]) for r in rows})
                 )
+                db.conn.executemany(
+                    f"INSERT OR REPLACE INTO {table} ({', '.join(names)}) VALUES ({', '.join('?' for _ in names)})",
+                    rows,
+                )
+            # Giới hạn đang đặt trên máy này luôn được ưu tiên, chỉ thêm những giới hạn chưa có
             db.conn.executemany(
-                "INSERT OR REPLACE INTO app_limits (exe_name, app_name, limit_minutes) VALUES (?, ?, ?)", limits
+                """
+                INSERT INTO app_limits (exe_name, app_name, limit_minutes) VALUES (?, ?, ?)
+                ON CONFLICT(exe_name) DO UPDATE SET
+                    app_name = excluded.app_name, limit_minutes = excluded.limit_minutes
+                WHERE app_limits.limit_minutes <= 0
+                """,
+                limits,
             )
             # Đường dẫn .exe đang có trên máy này luôn được ưu tiên
             db.conn.executemany("INSERT OR IGNORE INTO app_paths (exe_name, exe_path) VALUES (?, ?)", paths)
@@ -209,7 +218,8 @@ def _merge_database(db, src_path: str) -> dict:
         except Exception:
             db.conn.rollback()
             raise
-    return {"restored_days": len(take), "kept_days": len(src_totals) - len(take)}
+    restored = {d for d, _ in take}
+    return {"restored_days": len(restored), "kept_days": len({r[0] for r in data["daily_usage"]} - restored)}
 
 
 def _restore_icons(z: zipfile.ZipFile, base_dir: str):

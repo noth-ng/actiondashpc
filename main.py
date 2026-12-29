@@ -1222,8 +1222,9 @@ class ActionDashApp:
             return
         if not dialogs.askyesno(
             "Khôi phục dữ liệu",
-            "Các ngày trong bản sao lưu sẽ được thêm vào máy này.\n"
-            "Ngày nào có ở cả hai nơi thì giữ bên có nhiều thời gian sử dụng hơn.\n"
+            "Dữ liệu trong bản sao lưu sẽ được thêm vào máy này.\n"
+            "Ứng dụng nào có ở cả hai nơi trong cùng một ngày thì giữ bên có nhiều thời gian hơn.\n"
+            "Giới hạn thời gian đang đặt trên máy này được giữ nguyên.\n"
             "Lịch và danh sách trắng Focus sẽ được thay bằng bản trong tệp.\n\n"
             "Dữ liệu hiện tại được sao lưu lại trước khi thay đổi. Tiếp tục?",
             parent=self.root,
@@ -1250,8 +1251,8 @@ class ActionDashApp:
         self.request_data_load(animate=True, force_refresh=True)
         dialogs.showinfo(
             "Khôi phục thành công",
-            f"Đã khôi phục {result['restored_days']} ngày"
-            f" (giữ nguyên {result['kept_days']} ngày đã có sẵn trên máy này).\n\n"
+            f"Đã thêm dữ liệu cho {result['restored_days']} ngày"
+            f" ({result['kept_days']} ngày khác đã có đủ trên máy này nên giữ nguyên).\n\n"
             f"Dữ liệu trước khi khôi phục được lưu tại:\n{result['safety_path']}",
             parent=self.root,
         )
