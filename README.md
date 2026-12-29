@@ -61,6 +61,7 @@ Khi khôi phục:
 
 - Dữ liệu sử dụng chỉ lưu trên máy của bạn, trong `usage_log.db`.
 - Để hiện biểu tượng trang web, app gửi **tên miền** của trang tới dịch vụ favicon của Google hoặc DuckDuckGo.
+- Trang mở trong cửa sổ ẩn danh được gộp chung thành mục **Ẩn danh**: chỉ ghi thời gian, không ghi tên trang hay tên miền.
 - Tệp sao lưu `.zip` chứa lịch sử sử dụng máy, đừng chia sẻ công khai.
 
 ## Các tệp chính

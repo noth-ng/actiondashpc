@@ -15,7 +15,7 @@ from PIL import Image as PILImage, ImageDraw
 
 import dialogs
 from icons import private_browsing_icon
-from screen_time import PRIVATE_SITE_SUFFIX
+from usage_log import PRIVATE_SITE_NAME
 
 try:
     from focus_mode import (
@@ -502,7 +502,7 @@ def _resolve_item_pil_icon(item: dict, fav_dir: str, icon_cache: dict) -> PILIma
         return icon_cache[cache_key]
 
     pil_img = None
-    if kind == "web" and name.endswith(PRIVATE_SITE_SUFFIX):
+    if kind == "web" and name == PRIVATE_SITE_NAME:
         pil_img = private_browsing_icon()
     elif kind == "web":
         low = name.lower().strip()

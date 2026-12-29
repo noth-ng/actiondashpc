@@ -204,6 +204,7 @@ def _merge_database(db, src_path: str) -> dict:
             db.conn.executemany("INSERT OR IGNORE INTO app_paths (exe_name, exe_path) VALUES (?, ?)", paths)
             db.conn.executemany("INSERT OR IGNORE INTO site_hosts (site, host) VALUES (?, ?)", hosts)
             db.conn.commit()
+            db.merge_private_sites()
             db.load_site_hosts()
         except Exception:
             db.conn.rollback()

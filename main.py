@@ -63,8 +63,8 @@ from PIL.PngImagePlugin import PngInfo
 import psutil
 import pystray
 
-from screen_time import PRIVATE_SITE_SUFFIX, ScreenTimeTracker, canonicalize_website, strip_private_suffix
-from usage_log import UsageDatabase, _get_base_dir
+from screen_time import ScreenTimeTracker, canonicalize_website
+from usage_log import PRIVATE_SITE_NAME, UsageDatabase, _get_base_dir
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 APP_REG_NAME = "ActionDashPC"
@@ -535,10 +535,9 @@ class FaviconManager:
 
 
 def site_display_name(raw_sub_title: str) -> tuple[str, str]:
-    """Tên và loại của trang; trang mở ẩn danh được tách thành mục riêng, vd. "YouTube (Ẩn danh)"."""
+    """Tên và loại của trang để hiện trong danh sách."""
     name, category = canonicalize_website(raw_sub_title)
-    name = sanitize_tk_text(name).strip()
-    return (name + PRIVATE_SITE_SUFFIX if raw_sub_title.endswith(PRIVATE_SITE_SUFFIX) else name), category
+    return sanitize_tk_text(name).strip(), category
 
 
 def build_unified_items(
@@ -561,7 +560,7 @@ def build_unified_items(
 
             for raw_sub_title, raw_sub_cat, sub_sec in sub_items:
                 clean_brand, brand_cat = site_display_name(raw_sub_title)
-                is_private = clean_brand.endswith(PRIVATE_SITE_SUFFIX)
+                is_private = clean_brand == PRIVATE_SITE_NAME
 
                 if is_real_website_title(clean_brand):
                     promoted_sec_total += sub_sec
@@ -670,12 +669,12 @@ def sync_autostart_path():
         pass
 
 
-def get_item_hourly_map(db, date_str: str, item_key: str) -> dict[int, int]:
+def get_item_hourly_map(db, date_str: str, item_key: str, end_date: str | None = None) -> dict[int, int]:
     """Phân bổ theo giờ của một mục; trang web lấy số liệu của chính trang đó."""
     if not item_key.startswith("web::"):
-        return db.get_hourly_distribution(date_str, item_key)
+        return db.get_hourly_distribution(date_str, item_key, end_date)
     result = {h: 0 for h in range(24)}
-    for hour, raw_title, sec in db.get_web_hourly_rows(date_str):
+    for hour, raw_title, sec in db.get_web_hourly_rows(date_str, end_date):
         if f"web::{site_display_name(raw_title)[0].lower()}" == item_key and 0 <= hour <= 23:
             result[hour] += sec
     return result
@@ -836,7 +835,7 @@ class ActionDashApp:
     def _ensure_sub_favicon(self, sub_title: str):
         safe_sub = sanitize_tk_text(sub_title).strip()
         cache_key = f"sub::{safe_sub.lower()}"
-        if safe_sub.endswith(PRIVATE_SITE_SUFFIX):
+        if safe_sub == PRIVATE_SITE_NAME:
             if cache_key not in self.sub_icon_cache:
                 self.sub_icon_cache[cache_key] = ImageTk.PhotoImage(fit_icon(private_browsing_icon(), 20))
             return
@@ -859,8 +858,7 @@ class ActionDashApp:
         key = item["key"]
         label_name = item["name"]
 
-        if item.get("is_web") and label_name.endswith(PRIVATE_SITE_SUFFIX):
-            # Không tải icon trang: việc đó sẽ gửi tên miền đang xem ẩn danh ra ngoài
+        if item.get("is_web") and label_name == PRIVATE_SITE_NAME:
             if key not in self.list_icon_cache:
                 self._set_item_icon(key, private_browsing_icon())
             return
@@ -1292,10 +1290,17 @@ class ActionDashApp:
                 }
 
                 overall_hourly_map = self.db.get_hourly_distribution(target_date)
-                app_hourly_map = (
-                    get_item_hourly_map(self.db, target_date, app_exe)
-                    if app_exe
+                # Biểu đồ vòng giờ: xem 7 tuần thì cộng dồn từng khung giờ của cả tuần đang chọn
+                radar_range = (week_dates[0], week_dates[-1]) if show_weeks else (target_date, target_date)
+                radar_hourly_map = (
+                    self.db.get_hourly_distribution(radar_range[0], end_date=radar_range[1])
+                    if show_weeks
                     else overall_hourly_map
+                )
+                app_hourly_map = (
+                    get_item_hourly_map(self.db, radar_range[0], app_exe, radar_range[1])
+                    if app_exe
+                    else radar_hourly_map
                 )
 
                 app_week_rows = []
@@ -1319,6 +1324,8 @@ class ActionDashApp:
                     "window_breakdown": remaining_sub_map,
                     "weekly_window_breakdown": weekly_window_breakdown,
                     "overall_hourly_map": overall_hourly_map,
+                    "radar_range": radar_range,
+                    "radar_hourly_map": radar_hourly_map,
                     "app_hourly_map": app_hourly_map,
                     "app_week_rows": app_week_rows,
                 }
@@ -1670,13 +1677,18 @@ class ActionDashApp:
             self._start_mid_animation()
 
     def _load_selected_app_only(self, animate_mid: bool = True):
+        if not self.snapshot:
+            return
         app_exe = self.selected_app_exe
-        target_date = self.selected_date
+        radar_range = self.snapshot["radar_range"]
+        radar_hourly_map = self.snapshot["radar_hourly_map"]
 
         def worker():
             try:
-                app_hourly = get_item_hourly_map(self.db, target_date, app_exe) if app_exe else (
-                    self.snapshot["overall_hourly_map"] if self.snapshot else {h: 0 for h in range(24)}
+                app_hourly = (
+                    get_item_hourly_map(self.db, radar_range[0], app_exe, radar_range[1])
+                    if app_exe
+                    else radar_hourly_map
                 )
 
                 app_week = []
@@ -1690,6 +1702,10 @@ class ActionDashApp:
 
                 def apply_mid():
                     if not self.snapshot:
+                        return
+                    if self.snapshot["radar_range"] != radar_range:
+                        # Vừa chuyển sang ngày/tuần khác trong lúc đang đọc: đọc lại cho đúng khoảng mới
+                        self._load_selected_app_only(animate_mid)
                         return
                     self.snapshot["app_hourly_map"] = app_hourly
                     self.snapshot["app_week_rows"] = app_week
@@ -2614,9 +2630,7 @@ class ActionDashApp:
         web_count = sum(1 for it in daily_items if it.get("is_web"))
         app_count = len(daily_items) - web_count
 
-        week_prefix = "Tuần này" if self.week_offset == 0 else (
-            "Tuần trước" if self.week_offset == -1 else f"Cách đây {abs(self.week_offset)} tuần"
-        )
+        week_prefix = self._week_prefix()
         recent_weeks = snap.get("recent_weeks")
         if recent_weeks:
             first = datetime.strptime(recent_weeks[0][1], "%Y-%m-%d")
@@ -2695,6 +2709,11 @@ class ActionDashApp:
         self._update_bottom_header_and_buttons()
         self._draw_app_list(eased_t)
 
+    def _week_prefix(self) -> str:
+        if self.week_offset == 0:
+            return "Tuần này"
+        return "Tuần trước" if self.week_offset == -1 else f"Cách đây {abs(self.week_offset)} tuần"
+
     def _render_mid_chart(self, raw_t: float, eased_t: float):
         if self.root.state() == "withdrawn" or not self.snapshot:
             return
@@ -2712,13 +2731,15 @@ class ActionDashApp:
             self.mode_radar_btn.configure(bg=t["radar"], fg="#FFFFFF")
             self.mode_app_btn.configure(bg=t["pill"], fg=t["fg"])
 
+            # Đang xem 7 tuần thì số giờ là tổng của cả tuần, ghi rõ tuần nào ở tiêu đề
+            period = f" • {self._week_prefix()}" if snap["recent_weeks"] else ""
             if self.selected_app_exe:
                 h_map = snap["app_hourly_map"]
                 safe_app = truncate_text(self.selected_app_name or self.selected_app_exe, 24)
-                self.mid_title.config(text=f"Theo giờ • {safe_app}")
+                self.mid_title.config(text=f"Theo giờ • {safe_app}{period}")
             else:
-                h_map = snap["overall_hourly_map"]
-                self.mid_title.config(text="Tỷ lệ sử dụng theo giờ")
+                h_map = snap["radar_hourly_map"]
+                self.mid_title.config(text=f"Tỷ lệ sử dụng theo giờ{period}")
 
             peak_hour = max(h_map, key=h_map.get)
             peak_sec = h_map[peak_hour]
@@ -3414,9 +3435,8 @@ class ActionDashApp:
                 "Hãy bấm chọn một ứng dụng hoặc trang web trong danh sách bên dưới để đặt giới hạn.",
             )
             return
-        # Giới hạn của một trang tính chung cả lúc mở thường lẫn mở ẩn danh
-        exe_name = self.selected_app_exe.removesuffix(PRIVATE_SITE_SUFFIX.lower())
-        app_name = strip_private_suffix(self.selected_app_name or exe_name)
+        exe_name = self.selected_app_exe
+        app_name = self.selected_app_name or exe_name
 
         minutes = dialogs.askinteger(
             "Giới hạn sử dụng hàng ngày",

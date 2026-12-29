@@ -15,6 +15,8 @@ import psutil
 import win32gui
 import win32process
 
+from usage_log import PRIVATE_SITE_NAME, PRIVATE_SITE_SUFFIX
+
 try:
     from pycaw.pycaw import AudioUtilities, IAudioMeterInformation
     HAS_PYCAW = True
@@ -249,10 +251,10 @@ PRIVATE_TITLE_RE = re.compile(
     r"|(?:Firefox Private Browsing|Private Browsing|Duyệt web riêng tư)\)?\s*$",
     re.IGNORECASE,
 )
-PRIVATE_SITE_SUFFIX = " (Ẩn danh)"
 
 
 def strip_private_suffix(site_name: str) -> str:
+    """Tên thật của trang đang mở ẩn danh; chỉ dùng trong RAM để xét giới hạn và Focus Mode."""
     return site_name.strip().removesuffix(PRIVATE_SITE_SUFFIX)
 
 
@@ -567,7 +569,6 @@ def canonicalize_website(raw_title: str, url: str | None = None) -> tuple[str, s
     if not raw_title:
         return "Tab mới", "Trình duyệt"
 
-    raw_title = strip_private_suffix(raw_title)
     title = UNREAD_BADGE_RE.sub("", raw_title.strip())
     stripped = BROWSER_SUFFIX_RE.sub("", title).strip()
     if not stripped or stripped.lower() in {
@@ -705,6 +706,8 @@ class ScreenTimeTracker:
         self.current_app = "Đang khởi tạo..."
         self._thread = None
         self._last_alert_ts: dict[str, float] = {}
+        self._private_day = ""
+        self._private_seconds: dict[str, int] = {}
         self._last_err_log_ts: float = 0.0
         self._close_request_ts: dict[int, float] = {}  # hwnd -> lần gần nhất đã yêu cầu đóng
 
@@ -818,16 +821,30 @@ class ScreenTimeTracker:
                 )
         return True
 
+    def _add_private_seconds(self, today_str: str, web_key: str, seconds: int):
+        """Đếm giờ của từng trang ẩn danh chỉ trong RAM: giới hạn vẫn có tác dụng mà không lưu tên trang."""
+        if self._private_day != today_str:
+            self._private_day, self._private_seconds = today_str, {}
+        self._private_seconds[web_key] = self._private_seconds.get(web_key, 0) + seconds
+
+    def _get_private_seconds(self, today_str: str, web_key: str) -> int:
+        return self._private_seconds.get(web_key, 0) if self._private_day == today_str else 0
+
     def _check_and_enforce_limits(
-        self, today_str: str, exe_name: str, web_key: str | None, hwnd: int
+        self, today_str: str, exe_name: str, web_key: str | None, hwnd: int, is_private: bool = False
     ):
         now_ts = time.monotonic()
 
-        if web_key:
+        # Trang mở ẩn danh chịu cả giới hạn của chính trang đó lẫn giới hạn của mục "Ẩn danh"
+        web_keys = [web_key] if web_key else []
+        if is_private:
+            web_keys.append(f"web::{PRIVATE_SITE_NAME.lower()}")
+
+        for web_key in web_keys:
             web_limit = self.db.get_limit_info(web_key)
             if web_limit:
                 limit_name, limit_min = web_limit
-                total_web_sec = 0
+                total_web_sec = self._get_private_seconds(today_str, web_key)
                 for raw_t, sec in self.db.get_window_titles_seconds(today_str, BROWSER_EXES):
                     b_name, _ = canonicalize_website(raw_t)
                     if f"web::{b_name.strip().lower()}" == web_key:
@@ -897,8 +914,8 @@ class ScreenTimeTracker:
             sub_title, sub_category = parse_window_detail(
                 exe_name, app_name, raw_title, browser_url=browser_url
             )
-            if sub_title and exe_low in BROWSER_EXES and is_private_window(hwnd, raw_title):
-                sub_title += PRIVATE_SITE_SUFFIX
+            if exe_low in BROWSER_EXES and is_private_window(hwnd, raw_title):
+                sub_title = (sub_title or "Tab mới") + PRIVATE_SITE_SUFFIX
             return exe_name, app_name, category, exe_path, sub_title, sub_category, raw_title, browser_url, hwnd
         except Exception:
             return None
@@ -973,8 +990,21 @@ class ScreenTimeTracker:
                     (exe_name, app_name, category, exe_path, sub_title,
                      sub_category, raw_title, browser_url, hwnd) = info
                     suffix = " (Đang phát media)" if media_active else ""
-                    if sub_title and sub_title != app_name:
-                        self.current_app = f"{app_name} • {sub_title}{suffix}"
+
+                    is_private = bool(sub_title) and sub_title.endswith(PRIVATE_SITE_SUFFIX)
+                    if is_private:
+                        sub_title = strip_private_suffix(sub_title)
+                    # Tên được ghi và hiện ra ngoài: trang ẩn danh nào cũng chỉ là "Ẩn danh"
+                    shown_title = PRIVATE_SITE_NAME if is_private else sub_title
+
+                    current_web_key = None
+                    if exe_name.lower() in BROWSER_EXES and sub_title:
+                        brand_name, _ = canonicalize_website(sub_title)
+                        if brand_name and brand_name.strip():
+                            current_web_key = f"web::{brand_name.strip().lower()}"
+
+                    if shown_title and shown_title != app_name:
+                        self.current_app = f"{app_name} • {shown_title}{suffix}"
                     else:
                         self.current_app = f"{app_name}{suffix}"
 
@@ -989,15 +1019,16 @@ class ScreenTimeTracker:
                             app_name=app_name,
                             category=category,
                             exe_path=exe_path,
-                            sub_title=sub_title,
-                            sub_category=sub_category,
+                            sub_title=shown_title,
+                            sub_category="Trang web" if is_private else sub_category,
                             seconds=credit_sec,
                             is_web=exe_name.lower() in BROWSER_EXES,
                         )
+                        if is_private and current_web_key:
+                            self._add_private_seconds(today_str, current_web_key, credit_sec)
 
                     # Nhớ tên miền để tải được biểu tượng, vì lịch sử chỉ lưu tên rút gọn của trang
                     # (trang mở trong cửa sổ ẩn danh thì không nhớ)
-                    is_private = bool(sub_title) and sub_title.endswith(PRIVATE_SITE_SUFFIX)
                     site_host = (
                         _extract_host_from_url(browser_url) if browser_url and sub_title and not is_private else None
                     )
@@ -1007,7 +1038,7 @@ class ScreenTimeTracker:
                     blocked_by_focus = self._check_and_enforce_focus_mode(
                         exe_name=exe_name,
                         app_name=app_name,
-                        sub_title=strip_private_suffix(sub_title) if sub_title else sub_title,
+                        sub_title=sub_title,
                         raw_title=raw_title,
                         browser_url=browser_url,
                         hwnd=hwnd,
@@ -1015,13 +1046,7 @@ class ScreenTimeTracker:
                     if blocked_by_focus:
                         continue
 
-                    current_web_key = None
-                    if exe_name.lower() in BROWSER_EXES and sub_title:
-                        brand_name, _ = canonicalize_website(sub_title)
-                        if brand_name and brand_name.strip():
-                            current_web_key = f"web::{brand_name.strip().lower()}"
-
-                    self._check_and_enforce_limits(today_str, exe_name, current_web_key, hwnd)
+                    self._check_and_enforce_limits(today_str, exe_name, current_web_key, hwnd, is_private)
                 except Exception as exc:
                     self.current_app = f"Đang khôi phục theo dõi ({type(exc).__name__})..."
                     self._log_loop_error(exc)

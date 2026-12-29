@@ -4,6 +4,10 @@ import sqlite3
 import sys
 import threading
 
+# Mọi trang mở trong cửa sổ ẩn danh đều ghi chung dưới một tên, không ghi là trang nào
+PRIVATE_SITE_NAME = "Ẩn danh"
+PRIVATE_SITE_SUFFIX = f" ({PRIVATE_SITE_NAME})"
+
 
 def _get_base_dir() -> str:
     if getattr(sys, "frozen", False):
@@ -31,6 +35,7 @@ class UsageDatabase:
         self._init_tables()
         self._ensure_schema_columns()
         self._migrate_legacy_if_needed()
+        self.merge_private_sites()
         self.load_site_hosts()
 
         threading.Thread(target=self.backup_database, daemon=True).start()
@@ -130,6 +135,48 @@ class UsageDatabase:
                 """
             )
             self.conn.commit()
+
+    def merge_private_sites(self):
+        """Gộp các mục "YouTube (Ẩn danh)" do phiên bản trước ghi vào "Ẩn danh" và xóa tên trang đi."""
+        like = f"%{PRIVATE_SITE_SUFFIX}"
+        # Chỉ xét trình duyệt (chương trình có số liệu web), không đụng tới tên tài liệu của ứng dụng khác
+        is_old = "sub_title LIKE ? AND exe_name IN (SELECT DISTINCT exe_name FROM web_hourly_usage)"
+        with self._lock:
+            if not self.conn.execute(
+                f"SELECT EXISTS (SELECT 1 FROM window_usage WHERE {is_old})"
+                " OR EXISTS (SELECT 1 FROM web_hourly_usage WHERE sub_title LIKE ?)",
+                (like, like),
+            ).fetchone()[0]:
+                return
+            self.conn.execute("PRAGMA secure_delete=ON")  # Ghi đè luôn tên cũ, không để sót trong tệp
+            try:
+                self.conn.execute(
+                    f"""
+                    INSERT INTO window_usage (date, exe_name, sub_title, sub_category, seconds)
+                    SELECT date, exe_name, ?, 'Trang web', SUM(seconds) FROM window_usage
+                    WHERE {is_old} GROUP BY date, exe_name
+                    ON CONFLICT(date, exe_name, sub_title) DO UPDATE SET
+                        seconds = window_usage.seconds + excluded.seconds
+                    """,
+                    (PRIVATE_SITE_NAME, like),
+                )
+                self.conn.execute(f"DELETE FROM window_usage WHERE {is_old}", (like,))
+                self.conn.execute(
+                    """
+                    INSERT INTO web_hourly_usage (date, hour, exe_name, sub_title, seconds)
+                    SELECT date, hour, exe_name, ?, SUM(seconds) FROM web_hourly_usage
+                    WHERE sub_title LIKE ? GROUP BY date, hour, exe_name
+                    ON CONFLICT(date, hour, exe_name, sub_title) DO UPDATE SET
+                        seconds = web_hourly_usage.seconds + excluded.seconds
+                    """,
+                    (PRIVATE_SITE_NAME, like),
+                )
+                self.conn.execute("DELETE FROM web_hourly_usage WHERE sub_title LIKE ?", (like,))
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
 
     def load_site_hosts(self):
         """Tên trang (chữ thường) -> tên miền, giữ sẵn trong RAM để không ghi đĩa lặp lại mỗi giây."""
@@ -408,12 +455,12 @@ class UsageDatabase:
             ).fetchall()
         return [(str(r[1]), int(r[2])) for r in rows if str(r[0]).lower() in exe_names]
 
-    def get_web_hourly_rows(self, date_str: str) -> list[tuple[int, str, int]]:
-        """Các dòng (giờ, tên trang, giây) của mọi trình duyệt trong ngày."""
+    def get_web_hourly_rows(self, date_str: str, end_date: str | None = None) -> list[tuple[int, str, int]]:
+        """Các dòng (giờ, tên trang, giây) của mọi trình duyệt trong ngày, hoặc từ date_str đến hết end_date."""
         with self._lock:
             rows = self.conn.execute(
-                "SELECT hour, sub_title, seconds FROM web_hourly_usage WHERE date = ?",
-                (date_str,),
+                "SELECT hour, sub_title, seconds FROM web_hourly_usage WHERE date BETWEEN ? AND ?",
+                (date_str, end_date or date_str),
             ).fetchall()
         return [(int(r[0]), str(r[1]), int(r[2] or 0)) for r in rows]
 
@@ -457,7 +504,11 @@ class UsageDatabase:
             )
         return grouped
 
-    def get_hourly_distribution(self, date_str: str, exe_name: str | None = None) -> dict[int, int]:
+    def get_hourly_distribution(
+        self, date_str: str, exe_name: str | None = None, end_date: str | None = None
+    ) -> dict[int, int]:
+        """Số giây dùng trong từng khung giờ của một ngày; có end_date thì cộng dồn mọi ngày đến hết ngày đó."""
+        end_date = end_date or date_str
         result = {h: 0 for h in range(24)}
         with self._lock:
             if exe_name:
@@ -465,20 +516,20 @@ class UsageDatabase:
                     """
                     SELECT hour, SUM(seconds)
                     FROM hourly_usage
-                    WHERE date = ? AND exe_name = ?
+                    WHERE date BETWEEN ? AND ? AND exe_name = ?
                     GROUP BY hour
                     """,
-                    (date_str, exe_name),
+                    (date_str, end_date, exe_name),
                 ).fetchall()
             else:
                 rows = self.conn.execute(
                     """
                     SELECT hour, SUM(seconds)
                     FROM hourly_usage
-                    WHERE date = ?
+                    WHERE date BETWEEN ? AND ?
                     GROUP BY hour
                     """,
-                    (date_str,),
+                    (date_str, end_date),
                 ).fetchall()
 
         for h, sec in rows:
