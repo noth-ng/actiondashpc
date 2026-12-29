@@ -50,6 +50,7 @@ if hasattr(threading, "excepthook"):
     threading.excepthook = lambda a: _log_boot_crash("THREAD", "".join(traceback.format_exception(a.exc_type, a.exc_value, a.exc_traceback)))
 
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.colors import LinearSegmentedColormap, to_rgba
 from matplotlib.figure import Figure
 from matplotlib.offsetbox import AnnotationBbox, OffsetImage
 from matplotlib.patches import Wedge
@@ -723,6 +724,11 @@ def get_item_hourly_map(
     return result, estimated
 
 
+# Biểu đồ vòng giờ (bán kính 0 - 1): vòng lưới trong cùng là 0 phút, giờ dùng nhiều nhất gần chạm viền ngoài
+RADAR_ZERO_R = 0.2
+RADAR_PEAK_R = 0.93
+
+
 class ActionDashApp:
     def __init__(self, root: tk.Tk, show_event=None):
         self.root = root
@@ -786,7 +792,7 @@ class ActionDashApp:
         self._radar_hourly_map = {h: 0 for h in range(24)}
         self._radar_peak_hour = 0
         self._radar_peak_sec = 0
-        self._radar_outer_r = 11.5
+        self._radar_hour_r = np.full(24, RADAR_ZERO_R)
         self._radar_cursor_line = None
         self._radar_cursor_dot = None
 
@@ -1778,28 +1784,21 @@ class ActionDashApp:
             self.mid_sub_hour_lbl.config(text="  •  Chưa có dữ liệu", fg=t["sub_fg"])
 
     def _apply_radar_cursor_visuals(self):
+        """Đánh dấu giờ đang rê chuột; không rê thì đánh dấu giờ dùng nhiều nhất."""
         if self._radar_cursor_line is None or self._radar_cursor_dot is None:
             return
-        if self.hovered_radar_hour is None:
-            self._radar_cursor_line.set_visible(False)
-            self._radar_cursor_dot.set_visible(False)
-            if self._radar_peak_sec > 0:
-                self._update_radar_subtitle_text(self._radar_peak_sec, self._radar_peak_hour)
-            else:
-                self._update_radar_subtitle_text(0, None)
-        else:
-            h = self.hovered_radar_hour
-            sec = self._radar_hourly_map.get(h, 0)
-            r_val = sec / 60.0
-            theta = h * (2.0 * math.pi / 24.0)
-
-            self._radar_cursor_line.set_data([theta, theta], [0.0, self._radar_outer_r])
-            self._radar_cursor_line.set_visible(True)
-
-            self._radar_cursor_dot.set_data([theta], [r_val])
-            self._radar_cursor_dot.set_visible(True)
-
-            self._update_radar_subtitle_text(sec, h)
+        hour = self.hovered_radar_hour
+        if hour is None and self._radar_peak_sec > 0:
+            hour = self._radar_peak_hour
+        self._radar_cursor_line.set_visible(hour is not None)
+        self._radar_cursor_dot.set_visible(hour is not None)
+        if hour is None:
+            self._update_radar_subtitle_text(0, None)
+            return
+        theta = hour * (2.0 * math.pi / 24.0)
+        self._radar_cursor_line.set_data([theta, theta], [0.0, 1.0])
+        self._radar_cursor_dot.set_data([theta], [self._radar_hour_r[hour]])
+        self._update_radar_subtitle_text(self._radar_hourly_map.get(hour, 0), hour)
 
     def _on_mid_hover(self, event):
         if (
@@ -1814,7 +1813,7 @@ class ActionDashApp:
             event.inaxes != self.ax_mid
             or event.xdata is None
             or event.ydata is None
-            or float(event.ydata) > self._radar_outer_r * 1.15
+            or float(event.ydata) > 1.15
         ):
             if self.hovered_radar_hour is not None:
                 self.hovered_radar_hour = None
@@ -2889,6 +2888,7 @@ class ActionDashApp:
         self.canvas_week.draw_idle()
 
     def _draw_hourly_radar_chart(self, t: dict, hourly_map: dict, peak_hour: int, peak_sec: int, raw_t: float):
+        """Vòng tròn 24 giờ: vòng lưới trong cùng là mức 0, càng dùng nhiều đường càng nhô ra ngoài."""
         self._radar_hourly_map = hourly_map
         self._radar_peak_hour = peak_hour
         self._radar_peak_sec = peak_sec
@@ -2901,40 +2901,55 @@ class ActionDashApp:
 
         ax.set_theta_zero_location("N")
         ax.set_theta_direction(-1)
+        ax.set_axisbelow("line")  # Lưới nằm trên phần tô màu nhưng dưới đường biểu đồ
 
-        vals = np.array([hourly_map[h] / 60.0 for h in range(24)], dtype=float)
-        max_val = float(vals.max()) if vals.max() > 0 else 10.0
-        outer_r = max_val * 1.15
-        self._radar_outer_r = outer_r
+        vals = np.array([hourly_map[h] for h in range(24)], dtype=float)
+        radii = RADAR_ZERO_R + (RADAR_PEAK_R - RADAR_ZERO_R) * vals / max(vals.max(), 1.0)
 
-        angles_24 = np.linspace(0, 2 * np.pi, 24, endpoint=False)
-        angles_25 = np.append(angles_24, 2 * np.pi)
+        # Hai giờ chênh nhau thì nối bằng đường thẳng, gần bằng nhau thì đi theo cung tròn;
+        # sau đó chỉ bo nhẹ các góc để đỉnh vẫn nhọn và đúng giờ
+        steps = 30
+        angles = np.linspace(0, 2 * np.pi, 24 * steps + 1)
+        part = np.arange(steps) / steps
+        hour_angle = 2 * np.pi / 24
+        start, end = radii[:, None], np.roll(radii, -1)[:, None]
+        arc = start + (end - start) * part
+        straight = start * end * np.sin(hour_angle) / (
+            start * np.sin(hour_angle * part) + end * np.sin(hour_angle * (1 - part))
+        )
+        weight = np.abs(start - end) / np.maximum(start, end)
+        curve = (weight * straight + (1 - weight) * arc).ravel()
+        kernel = np.hanning(9)[1:-1]
+        half = len(kernel) // 2
+        curve = np.convolve(np.concatenate((curve[-half:], curve, curve[:half])), kernel / kernel.sum(), mode="valid")
+        curve = np.append(curve, curve[0])
+        self._radar_hour_r = curve[:-1:steps]  # Chấm tròn nằm đúng trên đường vẽ
 
-        smooth_24 = 0.2 * np.roll(vals, 1) + 0.6 * vals + 0.2 * np.roll(vals, -1)
-        smooth_24[peak_hour] = vals[peak_hour]
-        smooth_25 = np.append(smooth_24, smooth_24[0])
-
-        dense_angles = np.linspace(0, 2 * np.pi, 240)
-        dense_radii = np.interp(dense_angles, angles_25, smooth_25)
-
-        sweep_limit = raw_t * 2 * np.pi
-        mask = dense_angles <= sweep_limit
-        vis_angles = dense_angles[mask]
-        vis_radii = dense_radii[mask]
-
-        if len(vis_angles) > 1 and vals.max() > 0:
-            fill_angles = np.concatenate(([0.0], vis_angles, [vis_angles[-1]]))
-            fill_radii = np.concatenate(([0.0], vis_radii, [0.0]))
-            ax.fill(fill_angles, fill_radii, color=t["radar"], alpha=0.28)
-            ax.plot(vis_angles, vis_radii, color=t["radar"], linewidth=2.0)
+        visible = angles <= raw_t * 2 * np.pi + 1e-9
+        vis_angles, vis_radii = angles[visible], curve[visible]
+        if len(vis_angles) > 1:
+            outline, = ax.fill(
+                np.concatenate(([0.0], vis_angles, [vis_angles[-1]])),
+                np.concatenate(([0.0], vis_radii, [0.0])),
+                facecolor="none", edgecolor="none",
+            )
+            # Màu nhạt ở tâm, đậm dần ra ngoài, chỉ tô trong phần nằm dưới đường biểu đồ
+            # (dùng màu đục đã pha sẵn với màu nền, vì màu trong suốt sẽ lộ các đường ghép)
+            grid_angle, grid_r = np.meshgrid(np.linspace(0, 2 * np.pi, 73), np.linspace(0, 1.0, 11))
+            card, red = np.array(to_rgba(t["card"])), np.array(to_rgba(t["radar"]))
+            shade = ax.pcolormesh(
+                grid_angle, grid_r, grid_r, vmin=0.0, vmax=1.0, shading="gouraud", zorder=0.8,
+                cmap=LinearSegmentedColormap.from_list("radar", [card + (red - card) * 0.05, card + (red - card) * 0.70]),
+            )
+            shade.set_clip_path(outline)
+            ax.plot(vis_angles, vis_radii, color=t["radar"], linewidth=1.3, solid_joinstyle="round", zorder=4)
 
         self._radar_cursor_line, = ax.plot(
             [0.0, 0.0],
-            [0.0, outer_r],
+            [0.0, 1.0],
             color=t["radar"],
-            linestyle=(0, (3, 3)),
-            linewidth=1.6,
-            alpha=0.95,
+            linestyle=(0, (1.2, 2.6)),
+            linewidth=1.5,
             zorder=6,
             visible=False,
         )
@@ -2942,31 +2957,20 @@ class ActionDashApp:
             [0.0],
             [0.0],
             marker="o",
-            markersize=6.5,
+            markersize=8.5,
             color=t["radar"],
             markeredgecolor=t["card"],
-            markeredgewidth=0.8,
+            markeredgewidth=2.0,
             zorder=7,
             visible=False,
         )
 
         if raw_t >= 0.99:
-            if self.hovered_radar_hour is not None:
-                self._apply_radar_cursor_visuals()
-            elif peak_sec > 0:
-                peak_theta = angles_24[peak_hour]
-                self._radar_cursor_line.set_data([peak_theta, peak_theta], [0.0, outer_r])
-                self._radar_cursor_line.set_visible(True)
-                self._radar_cursor_dot.set_data([peak_theta], [vals[peak_hour]])
-                self._radar_cursor_dot.set_visible(True)
-                self._update_radar_subtitle_text(peak_sec, peak_hour)
-            else:
-                self._update_radar_subtitle_text(0, None)
+            self._apply_radar_cursor_visuals()
+        elif peak_sec > 0:
+            self._update_radar_subtitle_text(peak_sec, peak_hour)
         else:
-            if peak_sec > 0:
-                self._update_radar_subtitle_text(peak_sec, peak_hour)
-            else:
-                self._update_radar_subtitle_text(0, None)
+            self._update_radar_subtitle_text(0, None)
 
         tick_angles = np.linspace(0, 2 * np.pi, 12, endpoint=False)
         tick_labels = [
@@ -2977,8 +2981,8 @@ class ActionDashApp:
         ax.set_xticklabels(tick_labels, color=t["sub_fg"], fontsize=7.5)
         ax.tick_params(axis="x", pad=2)
 
-        ax.set_ylim(0, outer_r)
-        ax.set_yticks([max_val * 0.25, max_val * 0.5, max_val * 0.75, max_val])
+        ax.set_ylim(0, 1.0)
+        ax.set_yticks([0.2, 0.4, 0.6, 0.8])
         ax.set_yticklabels([])
         ax.grid(True, color=t["border"], linewidth=0.7, alpha=0.85)
         ax.spines["polar"].set_color(t["border"])
