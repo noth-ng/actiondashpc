@@ -470,6 +470,21 @@ class UsageDatabase:
                 )
             )
 
+    def get_usage_dates(self, exe_name: str) -> set[str]:
+        """Mọi ngày có dùng một ứng dụng."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT date FROM daily_usage WHERE exe_name = ? AND seconds > 0", (exe_name,)
+            ).fetchall()
+        return {str(r[0]) for r in rows}
+
+    def get_title_dates(self) -> list[tuple[str, str, str]]:
+        """Các dòng (ngày, exe, tên trang / cửa sổ) đã ghi từ trước tới nay."""
+        with self._lock:
+            return self.conn.execute(
+                "SELECT date, exe_name, sub_title FROM window_usage WHERE seconds > 0"
+            ).fetchall()
+
     def get_daily_summary(self, date_str: str) -> list[tuple]:
         with self._lock:
             rows = self.conn.execute(

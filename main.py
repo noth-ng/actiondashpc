@@ -15,7 +15,7 @@ from focus_mode import FocusModeManager, FocusModeWindow
 import dialogs
 from icons import ICON_SIZE, download_site_icon, extract_app_icon, fit_icon, generic_app_icon, private_browsing_icon
 from rounded import RoundButton, canvas_round_rect, refresh_rounded, round_corners
-from brand_colors import get_brand_border_color, get_brand_color
+from brand_colors import find_brand_color, get_brand_color, is_light_color, mark_windows_program, set_icon_color, visible_on
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from datetime import datetime, timedelta
@@ -217,7 +217,6 @@ SITE_DOMAIN_MAP = {
     "medium": "medium.com",
 }
 
-LIGHT_BRAND_HEXES = {"#F8FAFC", "#FFFFFF", "#F1F5F9", "#E6EDF3", "#E5E7EB", "#E2E8F0"}
 
 DOMAIN_REGEX = re.compile(r"\b([a-z0-9-]+(?:\.[a-z0-9-]+)+)\b", re.IGNORECASE)
 
@@ -409,14 +408,9 @@ def get_site_badge_color(title: str) -> str:
     return get_brand_color(title)
 
 
-def resolve_visual_brand(
-    name: str, category: str, theme_dict: dict, is_light: bool
-) -> tuple[str, str]:
-    fill_col = get_brand_color(name, category)
-    edge_col = get_brand_border_color(name, default_bg=theme_dict["card"])
-    if is_light and fill_col.upper() in LIGHT_BRAND_HEXES and edge_col == theme_dict["card"]:
-        edge_col = "#94A3B8"
-    return fill_col, edge_col
+def resolve_visual_brand(name: str, theme_dict: dict) -> str:
+    """Màu chủ đạo của một mục; mục không có icon riêng dùng chung màu với phần "Khác" của biểu đồ tròn."""
+    return visible_on(find_brand_color(name) or theme_dict["slices"][-1], theme_dict["card"])
 
 
 def create_fallback_tray_image() -> Image.Image:
@@ -453,7 +447,7 @@ def create_fallback_pil_icon(label_name: str, size=(32, 32), custom_color: str |
     draw = ImageDraw.Draw(img)
     draw.rounded_rectangle((8, 8, 120, 120), radius=36, fill=color)
     letter = label_name[0].upper() if label_name else "?"
-    text_col = "#0F172A" if color.upper() in LIGHT_BRAND_HEXES else "#FFFFFF"
+    text_col = "#0F172A" if is_light_color(color) else "#FFFFFF"
     draw.text((64, 64), letter, fill=text_col, font=_fallback_letter_font(), anchor="mm")
     return img.resize(size, Image.Resampling.LANCZOS)
 
@@ -724,6 +718,31 @@ def get_item_hourly_map(
     return result, estimated
 
 
+def get_item_streak(db, item_key: str) -> tuple[int, int, str]:
+    """(chuỗi ngày dùng liên tiếp hiện tại, chuỗi dài nhất, ngày dùng gần nhất) của ứng dụng hoặc trang web.
+
+    Hôm nay chưa dùng thì chuỗi tính tới hôm qua vẫn còn, chỉ đứt khi bỏ trọn một ngày.
+    """
+    if item_key.startswith("web::"):
+        used = {
+            day for day, exe, title in db.get_title_dates()
+            if is_browser_app(exe) and f"web::{site_display_name(title)[0].lower()}" == item_key
+        }
+    else:
+        used = db.get_usage_dates(item_key)
+    if not used:
+        return 0, 0, ""
+
+    longest = run = 0
+    prev = None
+    for day in sorted(datetime.strptime(d, "%Y-%m-%d").date() for d in used):
+        run = run + 1 if prev and (day - prev).days == 1 else 1
+        longest = max(longest, run)
+        prev = day
+    current = run if (datetime.now().date() - prev).days <= 1 else 0
+    return current, longest, prev.isoformat()
+
+
 # Biểu đồ vòng giờ (bán kính 0 - 1): vòng lưới trong cùng là 0 phút, giờ dùng nhiều nhất gần chạm viền ngoài
 RADAR_ZERO_R = 0.2
 RADAR_PEAK_R = 0.93
@@ -880,6 +899,8 @@ class ActionDashApp:
             self._draw_app_list(1.0)
             if not self._is_donut_animating:
                 self._render_donut_section(raw_t=1.0, eased_t=1.0)
+            if self.mid_chart_mode == "app" and not self._is_mid_animating:
+                self._render_mid_chart(raw_t=1.0, eased_t=1.0)  # Màu cột theo icon vừa tải
 
     def _ensure_sub_favicon(self, sub_title: str):
         safe_sub = sanitize_tk_text(sub_title).strip()
@@ -909,7 +930,7 @@ class ActionDashApp:
 
         if item.get("is_web") and label_name == PRIVATE_SITE_NAME:
             if key not in self.list_icon_cache:
-                self._set_item_icon(key, private_browsing_icon())
+                self._set_item_icon(key, label_name, private_browsing_icon())
             return
 
         if item.get("is_web"):
@@ -920,7 +941,7 @@ class ActionDashApp:
                 self.favicon_mgr.request_favicon(domain, ask_site=item["seconds"] >= 60)
                 if pil_fav is not None:
                     if self.favicon_applied.get(key) is not pil_fav:
-                        self._set_item_icon(key, pil_fav)
+                        self._set_item_icon(key, label_name, pil_fav)
                         self.favicon_applied[key] = pil_fav
                     return
 
@@ -930,13 +951,14 @@ class ActionDashApp:
                 pil_img = self._load_app_pil(parent, self.db.get_app_path(parent)) or create_fallback_pil_icon(
                     label_name, size=(128, 128), custom_color=get_site_badge_color(label_name)
                 )
-                self._set_item_icon(key, pil_img, is_fallback=True)
+                self._set_item_icon(key, label_name, pil_img, is_fallback=True)
             return
 
         if key in self.list_icon_cache and key not in self.fallback_used:
             return
 
         exe_path = item.get("exe_path")
+        mark_windows_program(label_name, key, exe_path)
         if (not exe_path or not os.path.exists(exe_path)) and key not in self._exe_lookup_attempted:
             self._exe_lookup_attempted.add(key)
             found_path = self._get_running_exe_map().get(key.lower())
@@ -946,17 +968,19 @@ class ActionDashApp:
 
         pil_img = self._load_app_pil(key, exe_path)
         if pil_img is not None:
-            self._set_item_icon(key, pil_img)
+            self._set_item_icon(key, label_name, pil_img)
         elif key not in self.list_icon_cache:
             pil_img = generic_app_icon() or create_fallback_pil_icon(
                 label_name, size=(128, 128), custom_color=get_brand_color(label_name)
             )
-            self._set_item_icon(key, pil_img, is_fallback=True)
+            self._set_item_icon(key, label_name, pil_img, is_fallback=True)
 
     def _site_domain(self, site_name: str) -> str | None:
         return resolve_site_domain(site_name) or self.db.site_hosts.get(site_name.strip().lower())
 
-    def _set_item_icon(self, key: str, pil_img: Image.Image, is_fallback: bool = False):
+    def _set_item_icon(self, key: str, name: str, pil_img: Image.Image, is_fallback: bool = False):
+        if not is_fallback:  # Icon mượn tạm của trình duyệt / Windows thì không phải màu của mục này
+            set_icon_color(name, pil_img)
         self.list_icon_cache[key] = ImageTk.PhotoImage(fit_icon(pil_img, 28))
         self.donut_icon_cache[key] = np.asarray(fit_icon(pil_img, 96))
         if is_fallback:
@@ -1352,6 +1376,7 @@ class ActionDashApp:
                     else (radar_hourly_map, False)
                 )
 
+                app_streak = get_item_streak(self.db, app_exe) if app_exe else (0, 0, "")
                 app_week_rows = []
                 if app_exe:
                     for d, d_lbl in zip(week_dates, day_labels):
@@ -1378,6 +1403,8 @@ class ActionDashApp:
                     "app_hourly_map": app_hourly_map,
                     "app_hourly_estimated": app_hourly_estimated,
                     "app_week_rows": app_week_rows,
+                    "app_streak": app_streak,
+                    "app_key": app_exe,  # Các số liệu app_* ở trên là của mục nào
                 }
 
                 def finish():
@@ -1434,12 +1461,17 @@ class ActionDashApp:
         elif not self._is_animating and not self._is_mid_animating and not self._is_donut_animating:
             self._render_frame(raw_t=1.0, eased_t=1.0)
 
+        if self.selected_app_exe and snap["app_key"] != self.selected_app_exe:
+            # Vừa chọn mục khác trong lúc đang đọc: đọc lại số liệu cho đúng mục đang chọn
+            self._load_selected_app_only(animate_mid=False)
+
     def _render_loading_state(self):
         if self.root.state() == "withdrawn":
             return
         t = THEMES[self.theme_name]
-        self.cards[0][2].config(text="0.0h")
-        self.cards[0][3].config(text="Đang đọc dữ liệu lịch sử...")
+        if not self.selected_app_exe:
+            self.cards[0][2].config(text="0.0h")
+            self.cards[0][3].config(text="Đang đọc dữ liệu lịch sử...")
         self.donut_sub_lbl.config(text="0% • Đang tải...", fg=t["radar"])
 
         self.fig_week.patch.set_facecolor(t["card"])
@@ -1749,10 +1781,11 @@ class ActionDashApp:
                             it["seconds"] for it in by_date.get(d, []) if it["key"] == app_exe
                         )
                         app_week.append((d, d_lbl, sec_for_day))
+                app_streak = get_item_streak(self.db, app_exe) if app_exe else (0, 0, "")
 
                 def apply_mid():
-                    if not self.snapshot:
-                        return
+                    if not self.snapshot or self.selected_app_exe != app_exe:
+                        return  # Đã chọn mục khác, lượt đọc của mục đó sẽ cập nhật
                     if self.snapshot["radar_range"] != radar_range:
                         # Vừa chuyển sang ngày/tuần khác trong lúc đang đọc: đọc lại cho đúng khoảng mới
                         self._load_selected_app_only(animate_mid)
@@ -1760,9 +1793,12 @@ class ActionDashApp:
                     self.snapshot["app_hourly_map"] = app_hourly
                     self.snapshot["app_hourly_estimated"] = estimated
                     self.snapshot["app_week_rows"] = app_week
+                    self.snapshot["app_streak"] = app_streak
+                    self.snapshot["app_key"] = app_exe
+                    self._update_usage_cards(raw_t=1.0, eased_t=1.0)
                     if animate_mid:
                         self._start_mid_animation()
-                    else:
+                    elif not self._is_animating and not self._is_mid_animating:
                         self._render_mid_chart(raw_t=1.0, eased_t=1.0)
 
                 self.root.after(0, apply_mid)
@@ -2059,11 +2095,12 @@ class ActionDashApp:
             card.grid(row=0, column=idx, sticky="nsew", padx=(0 if idx == 0 else 8, 0))
             self.kpi_frame.columnconfigure(idx, weight=1, uniform="col")
 
-            lbl_t = tk.Label(card, text=title, font=("Segoe UI", 8, "bold"), anchor="w")
+            # width=1: thẻ rộng theo lưới, chữ dài ngắn thế nào cũng không làm các thẻ xê dịch
+            lbl_t = tk.Label(card, text=title, font=("Segoe UI", 8, "bold"), anchor="w", width=1)
             lbl_t.pack(fill="x")
-            lbl_v = tk.Label(card, text=val, font=("Segoe UI", 15, "bold"), pady=2, anchor="w")
+            lbl_v = tk.Label(card, text=val, font=("Segoe UI", 15, "bold"), pady=2, anchor="w", width=1)
             lbl_v.pack(fill="x")
-            lbl_s = tk.Label(card, text=sub, font=("Segoe UI", 8), anchor="w")
+            lbl_s = tk.Label(card, text=sub, font=("Segoe UI", 8), anchor="w", width=1)
             lbl_s.pack(fill="x")
             self.cards.append((card, lbl_t, lbl_v, lbl_s))
 
@@ -2549,6 +2586,7 @@ class ActionDashApp:
             if self.mid_chart_mode == "app":
                 self.mid_chart_mode = "radar"
             self._draw_app_list(1.0)
+            self._update_usage_cards(raw_t=1.0, eased_t=1.0)
             self._start_mid_animation()
             return
 
@@ -2663,15 +2701,8 @@ class ActionDashApp:
         daily_items = snap["daily_items"]
         overall_hourly_map = snap["overall_hourly_map"]
 
-        today_str = datetime.now().strftime("%Y-%m-%d")
-        sel_dt = datetime.strptime(self.selected_date, "%Y-%m-%d")
-        sel_short = sel_dt.strftime("%d/%m")
-        is_today = self.selected_date == today_str
-
+        sel_short = datetime.strptime(self.selected_date, "%Y-%m-%d").strftime("%d/%m")
         total_day_sec = sum(it["seconds"] for it in daily_items)
-        anim_day_sec = int(round(total_day_sec * eased_t))
-        web_count = sum(1 for it in daily_items if it.get("is_web"))
-        app_count = len(daily_items) - web_count
 
         week_prefix = self._week_prefix()
         recent_weeks = snap.get("recent_weeks")
@@ -2689,17 +2720,7 @@ class ActionDashApp:
         max_kpi_val = 24 if self._layout_mode != "wide" else 20
 
         # 1. KPI Cards
-        self.cards[0][1].config(text=f"THỜI GIAN MÀN HÌNH ({'HÔM NAY' if is_today else sel_short})")
-        self.cards[0][2].config(text="0.0h" if raw_t == 0 else format_duration(anim_day_sec))
-        self.cards[0][3].config(text=truncate_text(f"{app_count} ứng dụng & {web_count} trang web ({sel_short})", max_kpi_sub))
-
-        active_days = sum(1 for r in weekly_rows if r[2] > 0)
-        avg_week_sec = int(sum(r[2] for r in weekly_rows) / (active_days if active_days > 0 else 1))
-        avg_t = self._progress_for("average", monday, eased_t, self._anim_start_time)
-        diff_pct = ((total_day_sec - avg_week_sec) / avg_week_sec * 100) if avg_week_sec > 0 else 0
-        sign = "+" if diff_pct >= 0 else ""
-        self.cards[1][2].config(text=format_duration(int(round(avg_week_sec * avg_t))) if avg_t > 0 else "0.0h")
-        self.cards[1][3].config(text=truncate_text(f"Ngày {sel_short} {sign}{diff_pct:.0f}% so với TB tuần", max_kpi_sub))
+        self._update_usage_cards(raw_t=raw_t, eased_t=eased_t)
 
         overall_peak_hour = max(overall_hourly_map, key=overall_hourly_map.get)
         overall_peak_sec = overall_hourly_map[overall_peak_hour]
@@ -2752,6 +2773,65 @@ class ActionDashApp:
         self._update_bottom_header_and_buttons()
         self._draw_app_list(eased_t)
 
+    def _update_usage_cards(self, raw_t: float, eased_t: float):
+        """Hai thẻ đầu: số liệu chung của máy, hoặc của riêng mục đang chọn trong danh sách."""
+        if self.root.state() == "withdrawn" or not self.snapshot:
+            return
+        snap = self.snapshot
+        app_key = self.selected_app_exe
+        if app_key and snap["app_key"] != app_key:
+            return  # Số liệu của mục vừa chọn đang được đọc, giữ nguyên thẻ để không hiện nhầm
+
+        monday, sunday = snap["monday"], snap["sunday"]
+        # Con số trung bình chỉ chạy hiệu ứng khi đổi tuần, không chạy khi đổi ngày hay chọn mục khác
+        avg_t = self._progress_for("average", (app_key, monday), eased_t, self._anim_start_time)
+        max_sub = 38 if self._layout_mode != "wide" else 34
+
+        def average(rows):
+            used = [r[2] for r in rows if r[2] > 0]
+            return int(sum(used) / len(used)) if used else 0, len(used)
+
+        if app_key:
+            name = truncate_text(self.selected_app_name or app_key, 14)
+            current, longest, last_day = snap["app_streak"]
+            avg_sec, days = average(snap["app_week_rows"])
+            week = {0: "TUẦN NÀY", -1: "TUẦN TRƯỚC"}.get(self.week_offset, f"{monday:%d/%m} - {sunday:%d/%m}")
+            streak_note = f"Dài nhất {longest} ngày" if current else (
+                f"Dùng gần nhất {last_day[8:10]}/{last_day[5:7]}" if last_day else "Chưa có dữ liệu"
+            )
+            texts = (
+                ("CHUỖI SỬ DỤNG LIÊN TIẾP HIỆN TẠI", f"{current} ngày", f"{name} • {streak_note}"),
+                (
+                    f"MỨC SỬ DỤNG TRUNG BÌNH {week}",
+                    format_duration(int(round(avg_sec * avg_t))),
+                    f"{name} • {f'{days} ngày có dùng' if days else 'Không dùng tuần này' if self.week_offset == 0 else 'Không dùng tuần đó'}",
+                ),
+            )
+        else:
+            items = snap["daily_items"]
+            sel_short = datetime.strptime(self.selected_date, "%Y-%m-%d").strftime("%d/%m")
+            is_today = self.selected_date == datetime.now().strftime("%Y-%m-%d")
+            total_sec = sum(it["seconds"] for it in items)
+            web_count = sum(1 for it in items if it.get("is_web"))
+            avg_sec, _ = average(snap["weekly_rows"])
+            diff_pct = (total_sec - avg_sec) / avg_sec * 100 if avg_sec > 0 else 0
+            texts = (
+                (
+                    f"THỜI GIAN MÀN HÌNH ({'HÔM NAY' if is_today else sel_short})",
+                    "0.0h" if raw_t == 0 else format_duration(int(round(total_sec * eased_t))),
+                    f"{len(items) - web_count} ứng dụng & {web_count} trang web ({sel_short})",
+                ),
+                (
+                    "TRUNG BÌNH TUẦN (T2 - CN)",
+                    format_duration(int(round(avg_sec * avg_t))) if avg_t > 0 else "0.0h",
+                    f"Ngày {sel_short} {'+' if diff_pct >= 0 else ''}{diff_pct:.0f}% so với TB tuần",
+                ),
+            )
+        for (_, *labels), (title, value, sub) in zip(self.cards, texts):
+            for label, text in zip(labels, (title, value, truncate_text(sub, max_sub))):
+                if label.cget("text") != text:  # Chữ không đổi thì không vẽ lại, tránh nháy
+                    label.config(text=text)
+
     def _week_prefix(self) -> str:
         if self.week_offset == 0:
             return "Tuần này"
@@ -2766,7 +2846,8 @@ class ActionDashApp:
         sunday = snap["sunday"]
 
         if self.mid_chart_mode == "app" and self.selected_app_exe:
-            self.mode_app_btn.configure(bg=t["accent3"], fg="#FFFFFF")
+            app_col = resolve_visual_brand(self.selected_app_name or self.selected_app_exe, t)
+            self.mode_app_btn.configure(bg=app_col, fg="#0F172A" if is_light_color(app_col) else "#FFFFFF")
             self.mode_radar_btn.configure(bg=t["pill"], fg=t["fg"])
             self._draw_app_weekly_bar_chart(t, snap["app_week_rows"], monday, sunday, eased_t)
         else:
@@ -2803,7 +2884,6 @@ class ActionDashApp:
             ax.axis("off")
             return
         bottom, top = (0.17 if any("\n" in r[1] for r in rows) else 0.13), 0.90
-        fig.subplots_adjust(left=0.12, right=0.98, bottom=bottom, top=top)
 
         secs = [r[2] for r in rows]
         peak = max(max(secs, default=0), 60)
@@ -2817,6 +2897,11 @@ class ActionDashApp:
         ax.set_yticks(ticks)
         ax.set_yticklabels([format_axis_time(v) for v in ticks])
         ax.tick_params(axis="y", colors=t["sub_fg"], labelsize=8, length=0, pad=4)
+        # Lề trái vừa đủ cho mốc giờ dài nhất (vd. "1g40"), nếu không sẽ bị cắt mất số đầu
+        renderer, fig_px = fig.canvas.get_renderer(), fig.get_size_inches()[0] * fig.dpi
+        label_px = max(lbl.get_window_extent(renderer).width for lbl in ax.get_yticklabels())
+        left = max(0.12, (label_px + 6 * fig.dpi / 72) / fig_px)
+        fig.subplots_adjust(left=left, right=0.98, bottom=bottom, top=top)
         ax.set_xticks(range(len(rows)))
         ax.set_xticklabels([r[1] for r in rows])
         ax.tick_params(axis="x", colors=t["sub_fg"], labelsize=7.5, length=3, pad=4)
@@ -2835,7 +2920,7 @@ class ActionDashApp:
 
         # Quy đổi điểm ảnh sang đơn vị trục để góc cột bo tròn đều dù trục ngang và dọc khác tỷ lệ
         fig_w, fig_h = fig.get_size_inches()
-        x_per_pt = len(rows) / (fig_w * 72 * (0.98 - 0.12))
+        x_per_pt = len(rows) / (fig_w * 72 * (0.98 - left))
         y_per_pt = y_max / (fig_h * 72 * (top - bottom))
         bar_w = 9.0 * x_per_pt
         aspect = y_per_pt / x_per_pt
@@ -2857,7 +2942,7 @@ class ActionDashApp:
                     color=color, fontsize=10.5, fontweight="bold", zorder=3,
                     bbox={"facecolor": t["card"], "edgecolor": "none", "pad": 1.5},
                 )
-                axis_px = fig.get_size_inches()[0] * fig.dpi * (0.98 - 0.12)
+                axis_px = fig.get_size_inches()[0] * fig.dpi * (0.98 - left)
                 half = label.get_window_extent(fig.canvas.get_renderer()).width / axis_px * len(rows) / 2
                 center = min(max(x, half - 0.5), len(rows) - 0.5 - half)
                 covered = [r[2] for i, r in enumerate(rows) if abs(i - center) < half + 0.25]
@@ -2999,14 +3084,15 @@ class ActionDashApp:
         run_id = max(self._anim_start_time, self._mid_anim_start_time)
         eased_t = self._progress_for("app_week", (self.selected_app_exe, monday), eased_t, run_id)
         total_app_week = sum(r[2] for r in app_rows)
+        app_col = resolve_visual_brand(self.selected_app_name or self.selected_app_exe, t)
         safe_name = truncate_text(self.selected_app_name or self.selected_app_exe, 24)
         self.mid_title.config(text=f"Tuần này • {safe_name}")
-        self.mid_sub_val_lbl.config(text=f"{monday.strftime('%d/%m')}-{sunday.strftime('%d/%m')}", fg=t["accent3"])
+        self.mid_sub_val_lbl.config(text=f"{monday.strftime('%d/%m')}-{sunday.strftime('%d/%m')}", fg=app_col)
         self.mid_sub_hour_lbl.config(text=f"  •  {format_vn_natural(int(total_app_week * eased_t))}", fg=t["fg"])
 
         self.fig_mid.clear()
         self.ax_mid = self.fig_mid.add_subplot(111)
-        self._draw_clean_bars(self.fig_mid, self.ax_mid, t, app_rows, self.selected_date, t["accent3"], eased_t)
+        self._draw_clean_bars(self.fig_mid, self.ax_mid, t, app_rows, self.selected_date, app_col, eased_t)
         self.canvas_mid.draw_idle()
 
     def _draw_app_donut_chart(
@@ -3020,7 +3106,6 @@ class ActionDashApp:
     ):
         self.donut_badge.config(text=badge_text)
         self.donut_slices_meta = []
-        is_light = self.theme_name == "light"
 
         self.ax_donut.clear()
         self.fig_donut.patch.set_facecolor(t["card"])
@@ -3041,15 +3126,11 @@ class ActionDashApp:
 
             slices = []
             for it in major_items:
-                brand_col, brand_edge = resolve_visual_brand(
-                    it["name"], it.get("category", ""), t, is_light
-                )
                 slices.append({
                     "exe": it["key"],
                     "name": it["name"],
                     "sec": it["seconds"],
-                    "color": brand_col,
-                    "edge": brand_edge,
+                    "color": resolve_visual_brand(it["name"], t),
                     "is_other": False,
                 })
             if other_sec > 0:
@@ -3058,7 +3139,6 @@ class ActionDashApp:
                     "name": "Khác",
                     "sec": other_sec,
                     "color": t["slices"][-1],
-                    "edge": t["card"],
                     "is_other": True,
                 })
 
@@ -3081,7 +3161,6 @@ class ActionDashApp:
                     "name": sl["name"],
                     "sec": sl["sec"],
                     "color": sl["color"],
-                    "edge": sl["edge"],
                     "is_other": sl["is_other"],
                     "cw_start": cw_start,
                     "cw_end": cw_end,
@@ -3104,7 +3183,6 @@ class ActionDashApp:
                     theta_end = cur_angle - vis_span + gap / 2.0
                     outer_r = 1.05 if is_hovered else 1.0
                     ring_w = 0.20 if is_hovered else 0.17
-                    has_edge = sl["edge"] != t["card"]
                     self.ax_donut.add_patch(
                         Wedge(
                             (0, 0),
@@ -3113,8 +3191,8 @@ class ActionDashApp:
                             theta_start,
                             width=ring_w,
                             facecolor=sl["color"],
-                            edgecolor=sl["edge"] if has_edge else "none",
-                            linewidth=1.5 if has_edge else 0.0,
+                            edgecolor="none",
+                            linewidth=0.0,
                         )
                     )
 
@@ -3153,8 +3231,6 @@ class ActionDashApp:
             pct_str = format_pct_badge(pct_val)
 
             callout_col = active_callout_meta["color"]
-            if is_light and callout_col.upper() in LIGHT_BRAND_HEXES:
-                callout_col = "#475569"
 
             self.donut_sub_lbl.config(
                 text=truncate_text(f"{pct_str}  •  {active_callout_meta['name']}", 34),
@@ -3190,9 +3266,7 @@ class ActionDashApp:
             )
         elif items and total_sec > 0:
             top_name = items[0]["name"]
-            top_col = get_brand_color(top_name, items[0].get("category", ""))
-            if is_light and top_col.upper() in LIGHT_BRAND_HEXES:
-                top_col = "#475569"
+            top_col = resolve_visual_brand(top_name, t)
             top_pct = int(round(items[0]["seconds"] / total_sec * 100 * eased_t))
             self.donut_sub_lbl.config(text=truncate_text(f"{top_pct}%  •  {top_name}", 34), fg=top_col)
         else:
@@ -3219,7 +3293,6 @@ class ActionDashApp:
         c = self.app_canvas
         c.delete("all")
         self.list_hitboxes = []
-        is_light = self.theme_name == "light"
 
         w = max(c.winfo_width(), 420)
         h = max(c.winfo_height(), 180)
@@ -3321,9 +3394,7 @@ class ActionDashApp:
             fill_ratio = min(1.0, max(0.0, share_val / 100.0))
             if fill_ratio > 0:
                 fill_w = max(4.0, (bar_x1 - bar_x0) * fill_ratio)
-                brand_col, brand_edge = resolve_visual_brand(raw_name, category, t, is_light)
-                bar_col = t["danger"] if is_over_limit else brand_col
-                has_bar_edge = (brand_edge != t["card"]) and not is_over_limit
+                bar_col = t["danger"] if is_over_limit else resolve_visual_brand(raw_name, t)
                 canvas_round_rect(
                     c,
                     bar_x0,
@@ -3332,8 +3403,8 @@ class ActionDashApp:
                     bar_y1,
                     3,
                     fill=bar_col,
-                    outline=brand_edge if has_bar_edge else "",
-                    width=1 if has_bar_edge else 0,
+                    outline="",
+                    width=0,
                 )
 
             cur_y = y1
@@ -3370,20 +3441,20 @@ class ActionDashApp:
                     safe_sub = truncate_text(raw_sub, max(14, int((w - 230) / 7.0)))
                     sub_cache_key = f"sub::{raw_sub.strip().lower()}"
                     sub_icon = self.sub_icon_cache.get(sub_cache_key)
-                    badge_col, badge_edge = resolve_visual_brand(raw_sub, sub_cat, t, is_light)
+                    badge_col = resolve_visual_brand(raw_sub, t)
 
                     if sub_icon:
                         c.create_image(73, mid_sy, image=sub_icon)
                     else:
                         badge_letter = safe_sub[0].upper() if safe_sub else "•"
-                        letter_col = "#0F172A" if badge_col.upper() in LIGHT_BRAND_HEXES else "#FFFFFF"
+                        letter_col = "#0F172A" if is_light_color(badge_col) else "#FFFFFF"
                         c.create_oval(
                             64,
                             mid_sy - 9,
                             82,
                             mid_sy + 9,
                             fill=badge_col,
-                            outline=badge_edge if badge_edge != t["card"] else "",
+                            outline="",
                         )
                         c.create_text(73, mid_sy, text=badge_letter, fill=letter_col, font=("Segoe UI", 8, "bold"))
 
@@ -3432,8 +3503,8 @@ class ActionDashApp:
                             sbar_y1,
                             2,
                             fill=badge_col,
-                            outline=badge_edge if badge_edge != t["card"] else "",
-                            width=1 if badge_edge != t["card"] else 0,
+                            outline="",
+                            width=0,
                         )
 
                 cur_y = group_bottom + 4

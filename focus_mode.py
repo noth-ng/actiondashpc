@@ -44,12 +44,15 @@ except Exception:
     win32ui = None
 
 try:
-    from brand_colors import get_brand_color
+    from brand_colors import get_brand_color, is_light_color
 except Exception:
     def get_brand_color(name: str, category: str = "") -> str:
         palette = ["#2563EB", "#059669", "#D97706", "#7C3AED", "#DC2626", "#0891B2"]
         idx = sum(ord(c) for c in (name or "A")) % len(palette)
         return palette[idx]
+
+    def is_light_color(_color: str) -> bool:
+        return False
 
 
 WEEKDAY_LABELS = ["T2", "T3", "T4", "T5", "T6", "T7", "CN"]
@@ -102,7 +105,6 @@ WEB_DOMAIN_HINTS = {
     "canva": "canva.com",
 }
 
-LIGHT_HEXES = {"#F8FAFC", "#FFFFFF", "#F1F5F9", "#E6EDF3", "#E5E7EB", "#E2E8F0"}
 
 
 def _get_app_base_dir() -> str:
@@ -298,7 +300,7 @@ def _make_badge_pil(label: str, is_web: bool = False, size=(20, 20)) -> Image.Im
     else:
         draw.rounded_rectangle((4, 4, 60, 60), radius=16, fill=color)
     ch = (label.strip()[0].upper()) if (label and label.strip()) else "?"
-    txt_col = "#1E1F22" if color.upper() in LIGHT_HEXES else "#FFFFFF"
+    txt_col = "#1E1F22" if is_light_color(color) else "#FFFFFF"
     draw.text((23, 18), ch, fill=txt_col)
     return img.resize(size, Image.Resampling.LANCZOS)
 
