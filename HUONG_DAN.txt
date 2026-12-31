@@ -8,6 +8,15 @@
 4. Bấm dấu X chỉ ẩn app xuống khay hệ thống. Muốn tắt hẳn: chuột phải vào biểu tượng
    ở khay > Thoát hẳn.
 
+MỚI Ở BẢN 1.2
+- Phím tắt dùng được mọi lúc, kể cả khi app đang ẩn dưới khay:
+  Ctrl+Alt+F bật/tắt Focus Mode, Ctrl+Alt+P chạy/tạm dừng Pomodoro.
+  Đổi hoặc tắt từng phím: bấm nút Lịch Focus, xem hàng "Phím tắt".
+- Nút Tổng kết: xuất ảnh PNG tổng kết tuần hoặc tháng để chia sẻ.
+- Nút "Hôm nay" có thêm 30 ngày qua, Tháng này và Khoảng ngày bất kỳ.
+- Ô tìm kiếm trên danh sách ứng dụng (Ctrl+F), gõ không dấu cũng được.
+- Bấm vào cột ở biểu đồ "Tuần này" để xem ngày và số giờ của cột đó.
+
 CHUYỂN DỮ LIỆU TỪ MÁY CŨ
 - Máy cũ: bấm Sao lưu > Sao lưu toàn bộ ra tệp .zip
 - Máy mới: bấm Sao lưu > Khôi phục từ tệp .zip

@@ -1,16 +1,16 @@
 @echo off
 rem Tao tep .zip sach (khong kem du lieu ca nhan) de dang len GitHub Releases hoac gui cho moi nguoi.
 rem Dong goi vao thu muc rieng nen KHONG dong app dang chay va khong dung toi dist\ActionDashPC.
-rem Cach dung: nhap dup, hoac chay  Dong_Goi_Release.bat 1.1
+rem Cach dung: nhap dup, hoac chay  Dong_Goi_Release.bat 1.2
 setlocal
 cd /d "%~dp0"
 
 set "VER=%~1"
-if "%VER%"=="" set /p "VER=Nhap so phien ban (vi du 1.1): "
-if "%VER%"=="" set "VER=1.1"
+if "%VER%"=="" set /p "VER=Nhap so phien ban (vi du 1.2): "
+if "%VER%"=="" set "VER=1.2"
 echo(%VER%| findstr /r /x "[0-9][0-9.]*" >nul
 if errorlevel 1 (
-    echo [LOI] So phien ban chi gom chu so va dau cham, vi du 1.1
+    echo [LOI] So phien ban chi gom chu so va dau cham, vi du 1.2
     goto :fail
 )
 

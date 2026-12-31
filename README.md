@@ -10,6 +10,10 @@
 - **Giới hạn thời gian mỗi ngày** cho ứng dụng hoặc trang web. Khi hết giờ, app cảnh báo và yêu cầu đóng.
 - **Focus Mode:** đặt lịch tập trung, chỉ cho phép ứng dụng và trang web trong danh sách trắng.
 - **Pomodoro** đồng bộ với Focus Mode, có đồng hồ nổi.
+- **Phím tắt toàn cục:** `Ctrl+Alt+F` bật/tắt Focus Mode, `Ctrl+Alt+P` chạy/tạm dừng Pomodoro, dùng được cả khi app đang ẩn. Đổi hoặc tắt riêng từng phím trong **📅 Lịch Focus**.
+- **Ảnh tổng kết tuần / tháng:** bấm **🎁 Tổng kết** để lưu ảnh PNG gồm giờ cao điểm, mục dùng nhiều nhất, chuỗi ngày giữ giới hạn, so sánh với kỳ trước và danh hiệu vui. Trang mở ẩn danh không hiện tên trong ảnh.
+- **Lọc khoảng ngày:** 30 ngày qua, tháng này hoặc khoảng ngày bất kỳ (tối đa 5 năm), trong nút **Hôm nay ▾**.
+- **Tìm kiếm nhanh** trong danh sách ứng dụng và trang web (`Ctrl+F`), gõ không dấu cũng được.
 - **Xuất báo cáo Excel.**
 - **Sao lưu và khôi phục bằng tệp `.zip`** để chuyển dữ liệu sang máy khác.
 - Chạy ngầm ở khay hệ thống, có thể tự khởi động cùng Windows (bản `.exe`).

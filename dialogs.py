@@ -1,8 +1,10 @@
 """Hộp thoại và menu cùng màu với giao diện (thay cho loại nền trắng mặc định của Windows)."""
 import ctypes
+from datetime import date
 import tkinter as tk
 from tkinter import ttk
 
+from date_range import MAX_DAYS, parse_day
 from rounded import RoundButton, round_corners, round_window
 
 _colors = {
@@ -61,8 +63,11 @@ def _button(parent, text: str, command, primary: bool = False, color: str | None
     )
 
 
-def _run_dialog(title, message, buttons, parent=None, icon="ℹ", icon_color=None, entry=None):
-    """Hiện hộp thoại và chờ. buttons: [(chữ, giá trị, là nút chính)]; giá trị cuối dùng khi hủy."""
+def _run_dialog(title, message, buttons, parent=None, icon="ℹ", icon_color=None, entry=None, fields=(("", ""),)):
+    """Hiện hộp thoại và chờ. buttons: [(chữ, giá trị, là nút chính)]; giá trị cuối dùng khi hủy.
+
+    entry: hàm đọc chữ trong các ô nhập, trả về (giá trị, lỗi). fields: [(tên ô, chữ có sẵn)].
+    """
     parent = parent or tk._default_root
     owner = parent.winfo_toplevel()
     visible = bool(owner.winfo_viewable())
@@ -92,21 +97,28 @@ def _run_dialog(title, message, buttons, parent=None, icon="ℹ", icon_color=Non
         justify="left", anchor="w", wraplength=440,
     ).pack(fill="x")
 
-    var = err_lbl = field = None
+    entries, err_lbl = [], None
     if entry is not None:
-        var = tk.StringVar(win)
-        field = tk.Entry(
-            right, textvariable=var, font=("Segoe UI", 11), bg=_colors["pill"], fg=_colors["fg"],
-            insertbackground=_colors["fg"], relief="flat",
-        )
-        field.pack(fill="x", ipady=5, pady=(12, 0))
-        round_corners(field, 6)
+        for label, initial in fields:
+            if label:
+                tk.Label(
+                    right, text=label, font=("Segoe UI", 9), bg=_colors["bg"], fg=_colors["sub_fg"], anchor="w"
+                ).pack(fill="x", pady=(10, 0))
+            field = tk.Entry(
+                right, font=("Segoe UI", 11), bg=_colors["pill"], fg=_colors["fg"],
+                insertbackground=_colors["fg"], relief="flat",
+            )
+            field.insert(0, initial)
+            field.select_range(0, "end")
+            field.pack(fill="x", ipady=5, pady=(3 if label else 12, 0))
+            round_corners(field, 6)
+            entries.append(field)
         err_lbl = tk.Label(right, text="", font=("Segoe UI", 9), bg=_colors["bg"], fg=_colors["danger"], anchor="w")
         err_lbl.pack(fill="x")
 
     def close(value):
         if entry is not None and value is not cancel_value:
-            value, err = entry(var.get())
+            value, err = entry(*(e.get() for e in entries))
             if err:
                 err_lbl.config(text=err)
                 return
@@ -140,7 +152,7 @@ def _run_dialog(title, message, buttons, parent=None, icon="ℹ", icon_color=Non
     win.deiconify()
     win.lift()
     win.grab_set()
-    (field or primary_btn).focus_force()
+    (entries[0] if entries else primary_btn).focus_force()
     win.wait_window()
     try:
         if prev_grab is not None and prev_grab.winfo_exists():
@@ -173,6 +185,25 @@ def askinteger(title, prompt, minvalue: int, maxvalue: int, parent=None) -> int 
         return number, ""
 
     return _run_dialog(title, prompt, [("Lưu", True, True), ("Hủy", None, False)], parent, icon="⏱", entry=check)
+
+
+def askdaterange(start: date, end: date, today: date, parent=None) -> tuple[date, date] | None:
+    def check(first_text, last_text):
+        first, last = parse_day(first_text, today), parse_day(last_text, today)
+        if first is None or last is None:
+            return None, "Vui lòng nhập ngày theo dạng ngày/tháng/năm, ví dụ 05/12/2026."
+        first, last = min(first, last), min(max(first, last), today)
+        if first > today:
+            return None, "Khoảng ngày này chưa tới."
+        if (last - first).days >= MAX_DAYS:
+            return None, "Khoảng ngày dài tối đa 5 năm."
+        return (first, last), ""
+
+    return _run_dialog(
+        "Chọn khoảng ngày", "Xem tổng thời gian sử dụng trong khoảng ngày bất kỳ.",
+        [("Xem", True, True), ("Hủy", None, False)], parent, icon="📅", entry=check,
+        fields=(("Từ ngày", f"{start:%d/%m/%Y}"), ("Đến ngày", f"{end:%d/%m/%Y}")),
+    )
 
 
 def popup_menu(button, items: list[tuple[str, object]]):

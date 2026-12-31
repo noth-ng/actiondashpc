@@ -15,7 +15,6 @@ import zipfile
 from PIL import Image
 
 from icons import ICON_SIZE, extract_app_icon, fit_icon
-from report_exporter import export_usage_report_excel
 
 DB_IN_ZIP = "usage_log.db"
 CONFIG_IN_ZIP = "focus_config.json"
@@ -101,6 +100,8 @@ def create_backup_zip(db, zip_path: str, base_dir: str, focus_config_path: str) 
         xlsx = os.path.join(tmp, "bao_cao.xlsx")
         csv_path = os.path.join(tmp, "chi_tiet.csv")
         _snapshot_db(db, snap)
+        from report_exporter import export_usage_report_excel  # Nạp thư viện Excel tốn RAM nên chỉ nạp khi cần
+
         export_usage_report_excel(SimpleNamespace(db_path=snap), xlsx)
         with closing(sqlite3.connect(snap)) as conn:
             _write_daily_csv(conn, csv_path)

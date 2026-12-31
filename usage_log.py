@@ -488,45 +488,81 @@ class UsageDatabase:
                 "SELECT date, exe_name, sub_title FROM window_usage WHERE seconds > 0"
             ).fetchall()
 
-    def get_daily_summary(self, date_str: str) -> list[tuple]:
+    def get_daily_summary(self, date_str: str, end_date: str | None = None) -> list[tuple]:
+        """Thời gian của từng ứng dụng trong một ngày; có end_date thì cộng dồn đến hết ngày đó."""
         with self._lock:
-            rows = self.conn.execute(
+            return self.conn.execute(
                 """
                 SELECT
                     d.exe_name,
                     COALESCE(NULLIF(d.app_name, ''), d.exe_name),
                     COALESCE(NULLIF(d.category, ''), 'Ứng dụng'),
-                    d.seconds,
+                    d.total,
                     l.limit_minutes,
                     p.exe_path
-                FROM daily_usage d
+                FROM (
+                    -- Có MAX(date) thì SQLite lấy tên và loại của ngày mới nhất
+                    SELECT exe_name, app_name, category, SUM(seconds) AS total, MAX(date)
+                    FROM daily_usage
+                    WHERE date BETWEEN ? AND ? AND seconds > 0
+                    GROUP BY exe_name
+                ) d
                 LEFT JOIN app_limits l ON d.exe_name = l.exe_name
                 LEFT JOIN app_paths p ON d.exe_name = p.exe_name
-                WHERE d.date = ? AND d.seconds > 0
-                ORDER BY d.seconds DESC
+                ORDER BY d.total DESC
                 """,
-                (date_str,),
+                (date_str, end_date or date_str),
             ).fetchall()
-            return rows
 
-    def get_daily_window_breakdown(self, date_str: str) -> dict[str, list[tuple[str, str, int]]]:
+    def get_daily_window_breakdown(
+        self, date_str: str, end_date: str | None = None
+    ) -> dict[str, list[tuple[str, str, int]]]:
         with self._lock:
             rows = self.conn.execute(
                 """
-                SELECT exe_name, sub_title, sub_category, seconds
+                SELECT exe_name, sub_title, sub_category, SUM(seconds) AS total, MAX(date)
                 FROM window_usage
-                WHERE date = ? AND seconds > 0
-                ORDER BY seconds DESC
+                WHERE date BETWEEN ? AND ? AND seconds > 0
+                GROUP BY exe_name, sub_title
+                ORDER BY total DESC
                 """,
-                (date_str,),
+                (date_str, end_date or date_str),
             ).fetchall()
 
         grouped: dict[str, list[tuple[str, str, int]]] = {}
-        for exe_name, sub_title, sub_category, sec in rows:
+        for exe_name, sub_title, sub_category, sec, _last_day in rows:
             grouped.setdefault(str(exe_name), []).append(
                 (str(sub_title), str(sub_category), int(sec))
             )
         return grouped
+
+    def get_daily_totals(self, start_date: str, end_date: str) -> dict[str, int]:
+        """Tổng thời gian dùng máy của từng ngày có dữ liệu."""
+        with self._lock:
+            return dict(self.conn.execute(
+                "SELECT date, SUM(seconds) FROM daily_usage WHERE date BETWEEN ? AND ? AND seconds > 0 GROUP BY date",
+                (start_date, end_date),
+            ).fetchall())
+
+    def get_app_rows(self, start_date: str, end_date: str, exe_name: str | None = None) -> list[tuple[str, str, int]]:
+        """(ngày, exe, số giây) của mọi ứng dụng, hoặc riêng một ứng dụng, trong khoảng ngày."""
+        with self._lock:
+            return self.conn.execute(
+                "SELECT date, exe_name, seconds FROM daily_usage "
+                "WHERE date BETWEEN ? AND ? AND seconds > 0 AND (? IS NULL OR exe_name = ?)",
+                (start_date, end_date, exe_name, exe_name),
+            ).fetchall()
+
+    def get_title_rows(
+        self, start_date: str, end_date: str, exe_name: str | None = None
+    ) -> list[tuple[str, str, str, int]]:
+        """(ngày, exe, tên trang / cửa sổ, số giây) trong khoảng ngày."""
+        with self._lock:
+            return self.conn.execute(
+                "SELECT date, exe_name, sub_title, seconds FROM window_usage "
+                "WHERE date BETWEEN ? AND ? AND seconds > 0 AND (? IS NULL OR exe_name = ?)",
+                (start_date, end_date, exe_name, exe_name),
+            ).fetchall()
 
     def get_hourly_distribution(
         self, date_str: str, exe_name: str | None = None, end_date: str | None = None

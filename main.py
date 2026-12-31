@@ -15,13 +15,18 @@ except Exception:
 
 from backup_transfer import BackupError, app_icon_filename, create_backup_zip, restore_backup_zip
 from focus_mode import FocusModeManager, FocusModeWindow
+from date_range import (
+    WEEKDAY_NAMES, WEEKDAYS, format_day, format_range, group_days, is_whole_month, last_30_days, month_of, range_name,
+    shift_range,
+)
 import dialogs
+from hotkeys import GlobalHotkeys
 from icons import ICON_SIZE, download_site_icon, extract_app_icon, fit_icon, generic_app_icon, private_browsing_icon
 from rounded import RoundButton, canvas_round_rect, refresh_rounded, round_corners
 from brand_colors import find_brand_color, get_brand_color, is_light_color, mark_windows_program, set_icon_color, visible_on
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import functools
 import gc
 import math
@@ -31,8 +36,9 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import ttk, filedialog
+from tkinter import ttk, filedialog, font as tkfont
 import traceback
+import unicodedata
 import winreg
 
 if sys.stdout is None:
@@ -71,6 +77,7 @@ import pystray
 from screen_time import ScreenTimeTracker, canonicalize_website
 from usage_log import PRIVATE_SITE_NAME, UsageDatabase, _get_base_dir
 
+APP_VERSION = "1.2"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 APP_REG_NAME = "ActionDashPC"
 MUTEX_NAME = "Local\\ActionDashPC_SingleInstance"
@@ -311,6 +318,29 @@ def truncate_text(text: str, max_chars: int) -> str:
     if max_chars <= 3 or len(s) <= max_chars:
         return s
     return s[: max_chars - 1].rstrip() + "…"
+
+
+@functools.lru_cache(maxsize=16)
+def _measure_font(font_spec: str) -> tkfont.Font:
+    return tkfont.Font(font=font_spec)
+
+
+def fit_text(label, *choices: str, width: int | None = None) -> str:
+    """Câu đầu tiên vừa bề rộng thật của nhãn (đúng cả khi Windows phóng to chữ); không câu nào vừa thì cắt câu cuối."""
+    width = width or label.winfo_width() - 2
+    measure = _measure_font(str(label.cget("font"))).measure
+    for text in map(sanitize_tk_text, choices):
+        if width <= 20 or measure(text) <= width:
+            return text
+    while text and measure(text + "…") > width:
+        text = text[:-1]
+    return text.rstrip() + "…"
+
+
+def fold_text(text: str) -> str:
+    """Chữ thường không dấu, để gõ 'tai lieu' vẫn tìm ra 'Tài liệu'."""
+    text = unicodedata.normalize("NFD", text.lower().replace("đ", "d"))
+    return "".join(ch for ch in text if not unicodedata.combining(ch))
 
 
 def is_browser_app(exe_name: str, category: str = "") -> bool:
@@ -731,6 +761,23 @@ def get_item_hourly_map(
     return result, estimated
 
 
+def get_item_day_totals(db, item_key: str, start: str, end: str) -> dict[str, int]:
+    """Thời gian từng ngày của một mục trong danh sách, tính giống build_unified_items."""
+    is_web = item_key.startswith("web::")
+    totals = {} if is_web else {day: int(sec) for day, _exe, sec in db.get_app_rows(start, end, item_key)}
+    if is_web or is_browser_app(item_key):
+        for day, exe, title, sec in db.get_title_rows(start, end, None if is_web else item_key):
+            if not is_browser_app(exe):
+                continue
+            name = site_display_name(title)[0]
+            if is_web:
+                if f"web::{name.lower()}" == item_key:
+                    totals[day] = totals.get(day, 0) + int(sec)
+            elif is_real_website_title(name):  # Đã tách thành mục riêng của trang web đó
+                totals[day] = max(0, totals.get(day, 0) - int(sec))
+    return totals
+
+
 def sum_by_weekday(rows: list[tuple[str, str, int]]) -> list[tuple]:
     """Nhiều tuần liền nhau (ngày, nhãn thứ, số giây) -> tổng của từng thứ; chỉ một tuần thì giữ nguyên."""
     if len(rows) <= 7:
@@ -834,7 +881,7 @@ class BarChart:
         x_per_pt = len(rows) / (fig_w * 72 * (0.98 - left))
         y_per_pt = y_max / axis_pt
         self.axis_px = fig_px * (0.98 - left)
-        self.bar_w = 9.0 * x_per_pt
+        self.bar_w = min(9.0 * x_per_pt, 0.72)  # Nhiều cột (cả tháng) thì cột mảnh lại để không dính nhau
         self.aspect = y_per_pt / x_per_pt
         self.min_height = peak * 0.04  # Có dùng dù chỉ 1 phút vẫn thấy một vạch nhỏ; không dùng thì để trống
         self.bars = [
@@ -925,7 +972,7 @@ class ActionDashApp:
     def __init__(self, root: tk.Tk, show_event=None):
         self.root = root
         self.show_event = show_event
-        self.root.title("ActionDash PC — Theo dõi thời gian sử dụng thiết bị")
+        self.root.title(f"ActionDash PC {APP_VERSION} — Theo dõi thời gian sử dụng thiết bị")
         self.root.geometry("1260x800")
         self.root.minsize(480, 560)
         self.root.report_callback_exception = self._handle_tk_exception
@@ -950,6 +997,7 @@ class ActionDashApp:
         self._was_zoomed = False
         self._redraw_paused = False     # Đang tạm ngừng cập nhật màn hình để sắp xếp lại
         self._header_layout = (None, False)  # (nút nằm dòng riêng, cửa sổ hẹp)
+        self._header_rows: list = []    # Các nút đang nằm trên từng dòng
 
         self.list_icon_cache: dict[str, ImageTk.PhotoImage] = {}
         self.sub_icon_cache: dict[str, ImageTk.PhotoImage] = {}
@@ -975,9 +1023,11 @@ class ActionDashApp:
         self.week_offset = 0
         self.selected_date = datetime.now().strftime("%Y-%m-%d")
         self._today_str = self.selected_date
-        self.week_dates = []
 
-        self.week_chart_mode = "day"    # "day" (T2 - CN) hoặc "weeks" (7 tuần gần nhất)
+        self.week_chart_mode = "day"    # "day" (T2 - CN), "weeks" (7 tuần gần nhất) hoặc "range" (khoảng ngày)
+        self.custom_range: tuple[date, date] | None = None  # Khoảng ngày đang xem ở chế độ "range"
+        self.range_pick: tuple[date, date] | None = None    # Cột đang chọn trong khoảng đó (None: xem tổng)
+        self.picked_weekday: int | None = None  # Thứ đang chọn khi biểu đồ giữa cộng dồn 7 tuần
         self.mid_chart_mode = "radar"   # "radar" hoặc "app"
         self.donut_mode = "day"         # "day" hoặc "week"
         self.donut_scope = "all"        # "all" hoặc "web"
@@ -991,6 +1041,7 @@ class ActionDashApp:
         self.selected_parent_exe = None
 
         self.expanded_apps = set()
+        self._list_filter = (None, "", [], {})  # (danh sách gốc, chữ đã lọc, kết quả), để không lọc lại mỗi lần vẽ
         self.list_hitboxes = []
         self._list_drawn = (0.0, 0.0)   # Khoảng cuộn đã vẽ của danh sách (chỉ vẽ các dòng nhìn thấy)
         self._list_progress = 1.0
@@ -1048,6 +1099,13 @@ class ActionDashApp:
 
         self.request_data_load(animate=True)
         self._auto_refresh()
+
+        self.hotkeys = GlobalHotkeys({
+            "focus": lambda: self._post(self._hotkey_focus),
+            "pomodoro": lambda: self._post(self._hotkey_pomodoro),
+        })
+        if self.focus_manager.hotkeys_enabled:
+            self._start_hotkeys(quiet="--minimized" in sys.argv)
 
     def _post(self, callback):
         """Nhờ luồng giao diện chạy callback; bỏ qua nếu cửa sổ vừa bị đóng hẳn."""
@@ -1271,6 +1329,10 @@ class ActionDashApp:
         menu = pystray.Menu(
             pystray.MenuItem("Mở ActionDash", self.show_window, default=True),
             pystray.MenuItem("Sao lưu dữ liệu ngay", self.backup_now),
+            pystray.MenuItem(
+                "Phím tắt toàn cục", self._toggle_hotkeys,
+                checked=lambda _item: self.focus_manager.hotkeys_enabled,
+            ),
             pystray.MenuItem("Thoát hẳn", self.quit_app),
         )
         tray_img = app_pil.resize((64, 64), Image.Resampling.LANCZOS)
@@ -1282,7 +1344,7 @@ class ActionDashApp:
                     self.tray_icon = pystray.Icon(
                         "ActionDashPC",
                         tray_img,
-                        "ActionDash PC (Đang theo dõi ngầm)",
+                        f"ActionDash PC {APP_VERSION} (Đang theo dõi ngầm)",
                         menu,
                     )
                     self.tray_icon.run()
@@ -1322,14 +1384,17 @@ class ActionDashApp:
     def _backup_btn_text(self) -> str:
         return "💾" if self._header_layout[1] else "💾 Sao lưu"
 
-    def _run_backup_job(self, busy_text: str, job, on_done):
+    def _recap_btn_text(self) -> str:
+        return "🎁" if self._header_layout[1] else "🎁 Tổng kết"
+
+    def _run_job(self, button, idle_text, busy_text: str, error_title: str, job, on_done):
         """Chạy job ở luồng nền để không đứng giao diện, rồi gọi on_done(kết quả) ở luồng chính."""
-        self.backup_btn.config(text=busy_text, state="disabled")
+        button.config(text=busy_text, state="disabled")
 
         def finish(result, err_text):
-            self.backup_btn.config(text=self._backup_btn_text(), state="normal")
+            button.config(text=idle_text(), state="normal")
             if err_text:
-                dialogs.showerror("Lỗi sao lưu / khôi phục", err_text, parent=self.root)
+                dialogs.showerror(error_title, err_text, parent=self.root)
             else:
                 on_done(result)
 
@@ -1340,11 +1405,140 @@ class ActionDashApp:
             except BackupError as exc:
                 err_text = str(exc)
             except Exception as exc:
-                _log_boot_crash("BACKUP", traceback.format_exc())
+                _log_boot_crash("JOB", traceback.format_exc())
                 err_text = f"Không thực hiện được:\n{exc}"
             self._post(lambda: finish(result, err_text))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _run_backup_job(self, busy_text: str, job, on_done):
+        self._run_job(self.backup_btn, self._backup_btn_text, busy_text, "Lỗi sao lưu / khôi phục", job, on_done)
+
+    # --- Ảnh tổng kết tuần / tháng ---
+    def _show_recap_menu(self):
+        today = datetime.now().date()
+        monday = today - timedelta(days=today.weekday())
+        this_week = (monday, monday + timedelta(days=6))
+        periods = (
+            ("Tuần này", this_week), ("Tuần trước", shift_range(*this_week, -1)),
+            ("Tháng này", month_of(today)), ("Tháng trước", shift_range(*month_of(today), -1)),
+        )
+        dialogs.popup_menu(self.recap_btn, [
+            (f"{name}  ({format_range(*period)})", lambda p=period: self._export_recap(*p)) for name, period in periods
+        ])
+
+    def _export_recap(self, start: date, end: date):
+        kind = f"Thang_{start:%m-%Y}" if is_whole_month(start, end) else f"Tuan_{start:%d-%m-%Y}"
+        path = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="Lưu ảnh tổng kết",
+            defaultextension=".png",
+            initialfile=f"ActionDash_Tong_ket_{kind}.png",
+            filetypes=[("Ảnh PNG (*.png)", "*.png")],
+        )
+        if not path:
+            return
+
+        def job():
+            import recap  # Chỉ nạp khi cần
+
+            first, last = start.isoformat(), end.isoformat()
+            items, _ = build_unified_items(
+                self.db.get_daily_summary(first, last), self.db.get_daily_window_breakdown(first, last), {}
+            )
+            data = recap.collect(self.db, start, end, datetime.now().date(), items)
+            if data is None:
+                return False
+            recap.render(data, load_app_icon(), self._recap_icon).save(path, "PNG")
+            return True
+
+        def done(saved: bool):
+            if saved:
+                os.startfile(path)
+            else:
+                dialogs.showinfo("Chưa có dữ liệu", f"Chưa có dữ liệu sử dụng trong {format_range(start, end)}.", parent=self.root)
+
+        self._run_job(self.recap_btn, self._recap_btn_text, "⏳ Đang vẽ...", "Lỗi tạo ảnh tổng kết", job, done)
+
+    def _recap_icon(self, item: dict) -> Image.Image:
+        name = item["name"]
+        if item["is_web"]:
+            domain = item["domain"] or self._site_domain(name)
+            icon = self.favicon_mgr.get_cached_pil(domain) if domain else None
+            return icon or create_fallback_pil_icon(name, (128, 128), get_site_badge_color(name))
+        icon = self._load_app_pil(item["key"], item["exe_path"]) or generic_app_icon()
+        return icon or create_fallback_pil_icon(name, (128, 128), get_brand_color(name))
+
+    # --- Phím tắt toàn cục ---
+    def _start_hotkeys(self, quiet: bool = False):
+        combos = self.focus_manager.hotkeys
+        failed = self.hotkeys.start(combos)
+        if failed and not quiet:
+            self.focus_manager.show_toast(
+                "Phím tắt chưa dùng được",
+                f"{', '.join(combos[action] for action in failed)} đang bị chương trình khác dùng.\n"
+                "Đổi phím khác trong Lịch Focus.", "#D97706",
+            )
+
+    def resume_hotkeys(self):
+        """Đăng ký lại các phím đang lưu, nếu người dùng không tắt phím tắt."""
+        if self.focus_manager.hotkeys_enabled:
+            self._start_hotkeys(quiet=True)
+        else:
+            self.hotkeys.stop()
+
+    def apply_hotkeys(self, combos: dict[str, str]) -> str:
+        """Đổi phím tắt; phím mới bị trùng thì giữ nguyên các phím cũ và trả về câu báo lỗi."""
+        manager = self.focus_manager
+        used = [combo for combo in combos.values() if combo]
+        if len(set(used)) < len(used):
+            self.resume_hotkeys()
+            return f"{used[0]} đang dùng cho phím tắt còn lại, vẫn giữ phím cũ."
+        taken = [combos[a] for a in self.hotkeys.start(combos) if combos[a] != manager.hotkeys[a]]
+        if not taken:
+            manager.hotkeys = combos
+            manager.save()
+        self.resume_hotkeys()
+        return f"{', '.join(taken)} đang bị chương trình khác dùng, vẫn giữ phím cũ." if taken else ""
+
+    def set_hotkeys_enabled(self, enabled: bool):
+        self.focus_manager.hotkeys_enabled = enabled
+        self.focus_manager.save()
+        self.resume_hotkeys()
+        win = getattr(self, "_focus_win", None)
+        if win is not None and win.winfo_exists():
+            win.hotkey_bar.refresh()
+
+    def _toggle_hotkeys(self, _icon=None, _item=None):
+        """Bật/tắt từ menu khay hệ thống (gọi ở luồng của khay)."""
+        enabled = not self.focus_manager.hotkeys_enabled
+        self.focus_manager.hotkeys_enabled = enabled  # Đổi ngay để menu khay hiện đúng dấu chọn
+        self._post(lambda: self.set_hotkeys_enabled(enabled))
+
+    def _hotkey_focus(self):
+        self._toggle_focus_quick()
+        manager = self.focus_manager
+        if manager.is_focus_active_now():
+            note = "Đang chặn ứng dụng và trang web ngoài danh sách trắng."
+            if not manager.enabled:
+                note = "Pomodoro đang trong hiệp tập trung nên vẫn chặn."
+        elif manager.enabled:
+            note = "Chưa chặn gì: đang nghỉ Pomodoro hoặc ngoài giờ trong lịch."
+        else:
+            note = "Không chặn ứng dụng hay trang web nào."
+        manager.show_toast(
+            f"🎯 Focus Mode: {'BẬT' if manager.enabled else 'TẮT'}", note, "#059669" if manager.enabled else "#80848E", 3
+        )
+
+    def _hotkey_pomodoro(self):
+        manager = self.focus_manager
+        manager.toggle_pomo()
+        phase = {"focus": "Hiệp tập trung", "short_break": "Nghỉ ngắn", "long_break": "Nghỉ dài"}.get(manager.pomo_phase, "")
+        minutes, seconds = divmod(manager.pomo_remaining_sec, 60)
+        manager.show_toast(
+            "🍅 Pomodoro đang chạy" if manager.pomo_running else "🍅 Pomodoro tạm dừng",
+            f"{phase} • còn {minutes:02d}:{seconds:02d}", None if manager.pomo_running else "#80848E", 3,
+        )
 
     def _export_zip(self):
         path = filedialog.asksaveasfilename(
@@ -1425,6 +1619,7 @@ class ActionDashApp:
         self.favicon_applied.clear()
         self.fallback_used.clear()
         self._app_pil_cache.clear()
+        self._list_filter = (None, "", [], {})
         with self.favicon_mgr._lock:
             self.favicon_mgr._pil_cache.clear()
 
@@ -1463,6 +1658,12 @@ class ActionDashApp:
         if today_str == self._today_str:
             return False
         follow_today = self.selected_date == self._today_str or self.root.state() == "withdrawn"
+        if self.custom_range:
+            # "30 ngày qua" và "Tháng này" đi theo ngày mới; khoảng tự chọn thì giữ nguyên
+            name = range_name(*self.custom_range, date.fromisoformat(self._today_str))
+            moved = {"30 ngày qua": last_30_days, "Tháng này": month_of}.get(name, lambda _day: self.custom_range)(today.date())
+            if moved != self.custom_range:
+                self.custom_range, self.range_pick = moved, None
         self._today_str = today_str
         if follow_today:
             self.week_offset = 0
@@ -1497,6 +1698,7 @@ class ActionDashApp:
 
     def shutdown(self):
         """Dọn dẹp sau khi cửa sổ đã đóng hẳn: dừng theo dõi rồi mới đóng cơ sở dữ liệu."""
+        self.hotkeys.stop()
         self.tracker.stop()
         if self.tracker.is_alive():
             self.tracker._thread.join(timeout=3)
@@ -1541,124 +1743,20 @@ class ActionDashApp:
             self.is_loading = True
             self._render_loading_state()
 
-        week_offset = self.week_offset
-        show_weeks = self.week_chart_mode == "weeks"
-        unselected = self.unselected
+        custom_range, range_pick = self.custom_range, self.range_pick
+        week_args = (self.week_offset, self.week_chart_mode == "weeks", self.unselected)
         selected_date = self.selected_date
         app_exe = self.selected_app_exe
         cached_days = dict(self._day_items_cache)
 
         def worker():
             try:
-                today_str = datetime.now().strftime("%Y-%m-%d")
-                weekly_rows, monday, sunday = self.db.get_week_range_summary(week_offset)
-                recent_weeks = self.db.get_recent_weeks_summary(week_offset) if show_weeks else []
-                week_dates = [r[0] for r in weekly_rows]
-                target_date = selected_date if selected_date in week_dates else week_dates[0]
-                # Khoảng ngày của phần "Theo tuần": tuần đang xem, hoặc cả 7 tuần khi không chọn cột nào
-                period_rows = weekly_rows
-                if unselected and show_weeks:
-                    period_rows = [r for w in recent_weeks for r in self.db.get_week_range_summary(w[0])[0]]
-                limits_map = self.db.get_all_limits()
-
-                daily_items: list[dict] = []
-                remaining_sub_map: dict[str, list[tuple[str, str, int]]] = {}
-                weekly_agg: dict[str, dict] = {}
-                weekly_sub_agg: dict[str, dict[str, list]] = {}
-                daily_items_by_date: dict[str, list[dict]] = {}
                 new_cache_entries: dict[str, tuple[list[dict], dict]] = {}
-
-                for d in [r[0] for r in period_rows]:
-                    # Chỉ đọc DB cho ngày hôm nay; các ngày cũ lấy từ RAM cache
-                    if d != today_str and d in cached_days:
-                        u_items, u_subs = cached_days[d]
-                    else:
-                        d_raw = self.db.get_daily_summary(d)
-                        d_win = self.db.get_daily_window_breakdown(d)
-                        u_items, u_subs = build_unified_items(d_raw, d_win, limits_map)
-                        if d != today_str:
-                            new_cache_entries[d] = (u_items, u_subs)
-
-                    daily_items_by_date[d] = u_items
-                    if d == target_date:
-                        daily_items = u_items
-                        remaining_sub_map = u_subs
-
-                    for it in u_items:
-                        k = it["key"]
-                        if k not in weekly_agg:
-                            weekly_agg[k] = dict(it)
-                            weekly_agg[k]["seconds"] = 0
-                        weekly_agg[k]["seconds"] += it["seconds"]
-                        if it.get("exe_path"):
-                            weekly_agg[k]["exe_path"] = it["exe_path"]
-
-                    for parent_k, sub_list in u_subs.items():
-                        if parent_k not in weekly_sub_agg:
-                            weekly_sub_agg[parent_k] = {}
-                        bucket = weekly_sub_agg[parent_k]
-                        for s_title, s_cat, s_sec in sub_list:
-                            if s_title not in bucket:
-                                bucket[s_title] = [s_title, s_cat, 0]
-                            bucket[s_title][2] += s_sec
-
-                weekly_items = sorted(
-                    (v for v in weekly_agg.values() if v["seconds"] > 0),
-                    key=lambda x: x["seconds"],
-                    reverse=True,
-                )
-                weekly_window_breakdown: dict[str, list[tuple[str, str, int]]] = {
-                    parent_k: sorted((tuple(v) for v in bucket.values()), key=lambda x: x[2], reverse=True)
-                    for parent_k, bucket in weekly_sub_agg.items()
-                }
-
-                overall_hourly_map = self.db.get_hourly_distribution(target_date)
-                # Biểu đồ vòng giờ: xem 7 tuần hoặc bỏ chọn cột thì cộng dồn từng khung giờ của cả khoảng
-                whole_period = show_weeks or unselected
-                radar_range = (period_rows[0][0], period_rows[-1][0]) if whole_period else (target_date, target_date)
-                radar_hourly_map = (
-                    self.db.get_hourly_distribution(radar_range[0], end_date=radar_range[1])
-                    if whole_period
-                    else overall_hourly_map
-                )
-                app_hourly_map, app_hourly_estimated = (
-                    get_item_hourly_map(self.db, radar_range[0], app_exe, radar_range[1])
-                    if app_exe
-                    else (radar_hourly_map, False)
-                )
-
-                app_streak = get_item_streak(self.db, app_exe) if app_exe else (0, 0, "")
-                app_week_rows = []
-                if app_exe:
-                    for d, d_lbl, _ in period_rows:
-                        sec_for_day = sum(
-                            it["seconds"] for it in daily_items_by_date.get(d, []) if it["key"] == app_exe
-                        )
-                        app_week_rows.append((d, d_lbl, sec_for_day))
-
-                snap = {
-                    "today_str": today_str,
-                    "weekly_rows": weekly_rows,
-                    "recent_weeks": recent_weeks,
-                    "unselected": unselected,
-                    "period_rows": period_rows,
-                    "monday": monday,
-                    "sunday": sunday,
-                    "target_date": target_date,
-                    "daily_items": daily_items,
-                    "weekly_items": weekly_items,
-                    "daily_items_by_date": daily_items_by_date,
-                    "window_breakdown": remaining_sub_map,
-                    "weekly_window_breakdown": weekly_window_breakdown,
-                    "overall_hourly_map": overall_hourly_map,
-                    "radar_range": radar_range,
-                    "radar_hourly_map": radar_hourly_map,
-                    "app_hourly_map": app_hourly_map,
-                    "app_hourly_estimated": app_hourly_estimated,
-                    "app_week_rows": app_week_rows,
-                    "app_streak": app_streak,
-                    "app_key": app_exe,  # Các số liệu app_* ở trên là của mục nào
-                }
+                if custom_range:
+                    snap = self._read_range_view(*custom_range, range_pick, selected_date)
+                else:
+                    snap = self._read_week_view(*week_args, selected_date, cached_days, new_cache_entries)
+                snap.update(self._read_item_details(app_exe, snap))
 
                 def finish():
                     if generation != self._load_generation:
@@ -1669,7 +1767,9 @@ class ActionDashApp:
 
                 self._post(finish)
                 if animate:
-                    self._request_favicons(daily_items + weekly_items, [remaining_sub_map, weekly_window_breakdown])
+                    self._request_favicons(
+                        snap["daily_items"] + snap["weekly_items"], [snap["window_breakdown"], snap["weekly_window_breakdown"]]
+                    )
             except Exception as exc:
                 self._handle_tk_exception(type(exc), exc, exc.__traceback__)
 
@@ -1683,12 +1783,177 @@ class ActionDashApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _read_week_view(
+        self, week_offset: int, show_weeks: bool, unselected: bool, selected_date: str, cached_days: dict, new_cache: dict
+    ) -> dict:
+        """Đọc số liệu của một tuần (hoặc 7 tuần gần nhất) ở luồng nền."""
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        weekly_rows, monday, sunday = self.db.get_week_range_summary(week_offset)
+        recent_weeks = self.db.get_recent_weeks_summary(week_offset) if show_weeks else []
+        week_dates = [r[0] for r in weekly_rows]
+        target_date = selected_date if selected_date in week_dates else week_dates[0]
+        # Khoảng ngày của phần "Theo tuần": tuần đang xem, hoặc cả 7 tuần khi không chọn cột nào
+        period_rows = weekly_rows
+        if unselected and show_weeks:
+            period_rows = [r for w in recent_weeks for r in self.db.get_week_range_summary(w[0])[0]]
+        limits_map = self.db.get_all_limits()
+
+        daily_items: list[dict] = []
+        remaining_sub_map: dict[str, list[tuple[str, str, int]]] = {}
+        weekly_agg: dict[str, dict] = {}
+        weekly_sub_agg: dict[str, dict[str, list]] = {}
+        daily_items_by_date: dict[str, list[dict]] = {}
+
+        for d in [r[0] for r in period_rows]:
+            # Chỉ đọc DB cho ngày hôm nay; các ngày cũ lấy từ RAM cache
+            if d != today_str and d in cached_days:
+                u_items, u_subs = cached_days[d]
+            else:
+                u_items, u_subs = build_unified_items(
+                    self.db.get_daily_summary(d), self.db.get_daily_window_breakdown(d), limits_map
+                )
+                if d != today_str:
+                    new_cache[d] = (u_items, u_subs)
+
+            daily_items_by_date[d] = u_items
+            if d == target_date:
+                daily_items = u_items
+                remaining_sub_map = u_subs
+
+            for it in u_items:
+                k = it["key"]
+                if k not in weekly_agg:
+                    weekly_agg[k] = dict(it)
+                    weekly_agg[k]["seconds"] = 0
+                weekly_agg[k]["seconds"] += it["seconds"]
+                if it.get("exe_path"):
+                    weekly_agg[k]["exe_path"] = it["exe_path"]
+
+            for parent_k, sub_list in u_subs.items():
+                bucket = weekly_sub_agg.setdefault(parent_k, {})
+                for s_title, s_cat, s_sec in sub_list:
+                    if s_title not in bucket:
+                        bucket[s_title] = [s_title, s_cat, 0]
+                    bucket[s_title][2] += s_sec
+
+        overall_hourly_map = self.db.get_hourly_distribution(target_date)
+        # Biểu đồ vòng giờ: xem 7 tuần hoặc bỏ chọn cột thì cộng dồn từng khung giờ của cả khoảng
+        whole_period = show_weeks or unselected
+        radar_range = (period_rows[0][0], period_rows[-1][0]) if whole_period else (target_date, target_date)
+        return {
+            "range": None,
+            "pick": None,
+            "range_bars": [],
+            "weekly_rows": weekly_rows,
+            "recent_weeks": recent_weeks,
+            "unselected": unselected,
+            "period_rows": period_rows,
+            "monday": monday,
+            "sunday": sunday,
+            "target_date": target_date,
+            "daily_items": daily_items,
+            "weekly_items": sorted(
+                (v for v in weekly_agg.values() if v["seconds"] > 0), key=lambda x: x["seconds"], reverse=True
+            ),
+            "daily_items_by_date": daily_items_by_date,
+            "window_breakdown": remaining_sub_map,
+            "weekly_window_breakdown": {
+                parent_k: sorted((tuple(v) for v in bucket.values()), key=lambda x: x[2], reverse=True)
+                for parent_k, bucket in weekly_sub_agg.items()
+            },
+            "overall_hourly_map": overall_hourly_map,
+            "radar_range": radar_range,
+            "radar_hourly_map": (
+                self.db.get_hourly_distribution(radar_range[0], end_date=radar_range[1])
+                if whole_period
+                else overall_hourly_map
+            ),
+        }
+
+    def _read_range_view(self, start: date, end: date, pick: tuple[date, date] | None, selected_date: str) -> dict:
+        """Đọc số liệu của khoảng ngày tùy chọn ở luồng nền.
+
+        SQLite cộng sẵn theo từng mục nên dù xem 30 ngày hay cả năm, RAM chỉ giữ một danh sách.
+        """
+        totals = self.db.get_daily_totals(start.isoformat(), end.isoformat())
+        bars = group_days(start, end, totals)
+        first, last = pick or (start, end)
+        last = max(first, min(last, datetime.now().date()))  # Không tính những ngày chưa tới
+        days = [first + timedelta(days=i) for i in range((last - first).days + 1)]
+        period_rows = [(d.isoformat(), WEEKDAYS[d.weekday()], totals.get(d.isoformat(), 0)) for d in days]
+        first_str, last_str = period_rows[0][0], period_rows[-1][0]
+        target_date = selected_date
+        if not first_str <= target_date <= last_str:
+            target_date = max((r[0] for r in period_rows if r[2]), default=last_str)
+
+        limits_map = self.db.get_all_limits()
+
+        def read(day_from: str, day_to: str):
+            return (
+                *build_unified_items(
+                    self.db.get_daily_summary(day_from, day_to),
+                    self.db.get_daily_window_breakdown(day_from, day_to),
+                    limits_map,
+                ),
+                self.db.get_hourly_distribution(day_from, end_date=day_to),
+            )
+
+        items, subs, hours = read(first_str, last_str)
+        day_items, day_subs, day_hours = (items, subs, hours) if first == last else read(target_date, target_date)
+        return {
+            "range": (start, end),
+            "pick": pick,
+            "range_bars": bars,
+            "daily_bars": len(bars) == (end - start).days + 1,  # Mỗi cột là một ngày (không phải tuần, tháng)
+            "weekly_rows": period_rows,
+            "recent_weeks": [],
+            "unselected": True,  # Mọi phần hiện tổng của cả khoảng (hoặc của cột đang chọn)
+            "period_rows": period_rows,
+            "monday": first,
+            "sunday": last,
+            "target_date": target_date,
+            "daily_items": day_items,
+            "weekly_items": items,
+            "daily_items_by_date": {},
+            "window_breakdown": day_subs,
+            "weekly_window_breakdown": subs,
+            "overall_hourly_map": day_hours,
+            "radar_range": (first_str, last_str),
+            "radar_hourly_map": hours,
+        }
+
+    def _read_item_details(self, app_exe: str | None, view: dict) -> dict:
+        """Số liệu riêng của mục đang chọn trong khoảng đang xem (đọc ở luồng nền)."""
+        details = {
+            "app_key": app_exe,  # Các số liệu app_* là của mục nào
+            "app_hourly_map": view["radar_hourly_map"],
+            "app_hourly_estimated": False,
+            "app_streak": (0, 0, ""),
+            "app_week_rows": [],
+            "app_range_bars": [],
+        }
+        if not app_exe:
+            return details
+        first, last = view["radar_range"]
+        details["app_hourly_map"], details["app_hourly_estimated"] = get_item_hourly_map(self.db, first, app_exe, last)
+        details["app_streak"] = get_item_streak(self.db, app_exe)
+        if view["range"]:
+            start, end = view["range"]
+            totals = get_item_day_totals(self.db, app_exe, start.isoformat(), end.isoformat())
+            details["app_range_bars"] = group_days(start, end, totals)
+        else:
+            totals = {
+                d: sum(it["seconds"] for it in day_items if it["key"] == app_exe)
+                for d, day_items in view["daily_items_by_date"].items()
+            }
+        details["app_week_rows"] = [(d, label, totals.get(d, 0)) for d, label, _ in view["period_rows"]]
+        return details
+
     def _on_data_loaded(self, snap: dict, animate: bool):
         self.is_loading = False
         if self.root.state() == "withdrawn":
             return  # Đang ẩn dưới khay: không giữ gì trong RAM, lúc mở lại cửa sổ sẽ đọc lại từ đầu
         self.selected_date = snap["target_date"]
-        self.week_dates = [r[0] for r in snap["weekly_rows"]]
         self._sync_modes_with_selection(snap["unselected"])
 
         # Tự làm mới 5 giây/lần: nếu dữ liệu không đổi (vd. đang xem ngày cũ, hoặc máy đang
@@ -1857,21 +2122,53 @@ class ActionDashApp:
         def label(text, active):
             return ("●  " if active else "○  ") + text
 
-        is_weeks = self.week_chart_mode == "weeks"
+        mode, today = self.week_chart_mode, datetime.now().date()
+        name = range_name(*self.custom_range, today) if self.custom_range else ""
         dialogs.popup_menu(self.today_btn, [
-            (label("Hôm nay (từng ngày T2 - CN)", not is_weeks), self.go_today),
-            (label("Tuần này (7 tuần gần nhất)", is_weeks), self.go_this_week),
+            (label("Hôm nay (từng ngày T2 - CN)", mode == "day"), self.go_today),
+            (label("Tuần này (7 tuần gần nhất)", mode == "weeks"), self.go_this_week),
+            (label("30 ngày qua", name == "30 ngày qua"), lambda: self._show_range(*last_30_days(today))),
+            (label("Tháng này", name == "Tháng này"), lambda: self._show_range(*month_of(today))),
+            (
+                label("Khoảng ngày bất kỳ...", mode == "range" and name not in ("30 ngày qua", "Tháng này")),
+                self._ask_range,
+            ),
         ])
 
+    def _ask_range(self):
+        today = datetime.now().date()
+        start, end = self.custom_range or last_30_days(today)
+        chosen = dialogs.askdaterange(start, min(end, today), today, parent=self.root)
+        if chosen:
+            self._show_range(*chosen)
+
+    def _show_range(self, start: date, end: date):
+        self._set_period_mode("range")
+        self.custom_range = (start, end)
+        self.today_btn.config(text=f"{range_name(start, end, datetime.now().date()) or 'Khoảng ngày'} ▾")
+        self.request_data_load(animate=True)
+
+    def _shift_shown_range(self, step: int):
+        today = datetime.now().date()
+        start, end = shift_range(*self.custom_range, step)
+        if start <= today:
+            if end > today and not is_whole_month(start, end):
+                start, end = start - (end - today), today
+            self._show_range(start, end)
+
     def _set_period_mode(self, mode: str):
-        """Đổi biểu đồ tuần giữa 'day' và 'weeks'; biểu đồ tròn và danh sách đi theo cùng."""
+        """Đổi biểu đồ tuần giữa 'day', 'weeks' và 'range'; biểu đồ tròn và danh sách đi theo cùng."""
         self.week_chart_mode = mode
-        self.donut_mode = self.list_mode = "week" if mode == "weeks" else "day"
+        self.donut_mode = self.list_mode = "day" if mode == "day" else "week"
         self.unselected = False
+        self.custom_range = self.range_pick = self.picked_weekday = None
         self._modes_before_unselect = None
         self.hovered_donut_exe = None
         self.hovered_target = None
         self.today_btn.config(text="Tuần này ▾" if mode == "weeks" else "Hôm nay ▾")
+        for button in (self.donut_week_btn, self.list_week_btn):
+            button.config(text="Cả khoảng" if mode == "range" else "Theo tuần")
+        self.mode_app_btn.config(text="Khoảng này" if mode == "range" else "Tuần này")
 
     def _sync_modes_with_selection(self, unselected: bool):
         """Bỏ chọn cột thì biểu đồ tròn và danh sách chuyển sang tổng; chọn lại cột thì trở về như trước."""
@@ -1895,19 +2192,24 @@ class ActionDashApp:
         return -(-self.week_offset // 7) * 7
 
     def prev_week(self):
-        if self.unselected and self.week_chart_mode == "weeks":
+        if self.custom_range:
+            self._shift_shown_range(-1)
+        elif self.unselected and self.week_chart_mode == "weeks":
             self._go_to_week(self._newest_week_of_page() - 7)  # Đang xem tổng 7 tuần: lùi cả 7 tuần
         else:
             self._go_to_week(self.week_offset - 1)
 
     def next_week(self):
-        if self.unselected and self.week_chart_mode == "weeks":
+        if self.custom_range:
+            self._shift_shown_range(1)
+        elif self.unselected and self.week_chart_mode == "weeks":
             if self._newest_week_of_page() < 0:
                 self._go_to_week(self._newest_week_of_page() + 7)
         elif self.week_offset < 0:
             self._go_to_week(self.week_offset + 1)
 
     def _go_to_week(self, offset: int):
+        self.picked_weekday = None
         self.week_offset = offset
         if self.week_offset == 0:
             self.selected_date = datetime.now().strftime("%Y-%m-%d")
@@ -1925,31 +2227,67 @@ class ActionDashApp:
         self._set_period_mode("weeks")
         self._go_to_week(0)
 
-    def on_week_chart_click(self, event):
-        if event.inaxes != self.ax_week or event.xdata is None:
-            return
+    @staticmethod
+    def _clicked_column(event, ax, count: int) -> int | None:
+        if event.inaxes != ax or event.xdata is None:
+            return None
         idx = int(round(event.xdata))
-        weeks = self.snapshot.get("recent_weeks") if self.snapshot else None
-        if weeks:
-            if 0 <= idx < len(weeks) and abs(event.xdata - idx) <= 0.45:
-                if weeks[idx][0] == self.week_offset:
-                    self._toggle_unselected()
-                else:
-                    self.unselected = False
-                    self._go_to_week(weeks[idx][0])
+        return idx if 0 <= idx < count and abs(event.xdata - idx) <= 0.45 else None
+
+    def on_week_chart_click(self, event):
+        snap = self.snapshot
+        if not snap or bool(snap["range"]) != bool(self.custom_range):
+            return  # Đang chuyển sang chế độ khác, biểu đồ trên màn hình là của chế độ cũ
+        weeks = snap["recent_weeks"]
+        rows = snap["range_bars"] or weeks or snap["weekly_rows"]
+        idx = self._clicked_column(event, self.ax_week, len(rows))
+        if idx is None:
             return
-        if 0 <= idx < len(self.week_dates) and abs(event.xdata - idx) <= 0.45:
-            new_date = self.week_dates[idx]
-            if new_date == self.selected_date:
-                self._toggle_unselected()
-            else:
-                self.unselected = False
-                self.selected_date = new_date
-                self.request_data_load(animate=True)
+        key = rows[idx][0]
+        if snap["range"]:
+            self._pick_range_column(key)
+        elif not weeks:
+            self._pick_day(key)
+        elif key == self.week_offset:
+            self._toggle_unselected()
+        else:
+            self.unselected = False
+            self._go_to_week(key)
+
+    def _on_mid_click(self, event):
+        """Bấm một cột của biểu đồ giữa: xem số giờ và ngày của cột đó, bấm lại để xem tổng."""
+        snap = self.snapshot
+        if self.mid_chart_mode != "app" or not snap or bool(snap["range"]) != bool(self.custom_range):
+            return
+        rows = self._mid_bar_rows()
+        idx = self._clicked_column(event, self.ax_mid, len(rows))
+        if idx is None:
+            return
+        key = rows[idx][0]
+        if snap["range"]:
+            self._pick_range_column(key)
+        elif isinstance(key, int):  # Mỗi cột là tổng một thứ trong 7 tuần, không phải một ngày cụ thể
+            self.picked_weekday = None if key == self.picked_weekday else key
+            self._start_mid_animation()
+        elif not snap["recent_weeks"] or key != self.selected_date:
+            self._pick_day(key)
+
+    def _pick_day(self, day: str):
+        if day == self.selected_date:
+            self._toggle_unselected()
+        else:
+            self.unselected = False
+            self.selected_date = day
+            self.request_data_load(animate=True)
+
+    def _pick_range_column(self, key: tuple[date, date]):
+        self.range_pick = None if key == self.range_pick else key
+        self.request_data_load(animate=True)
 
     def _toggle_unselected(self):
         """Bấm lại cột đang chọn: bỏ chọn, bấm lần nữa: chọn lại."""
         self.unselected = not self.unselected
+        self.picked_weekday = None
         self.request_data_load(animate=True)
 
     def set_donut_mode(self, mode: str):
@@ -1977,71 +2315,106 @@ class ActionDashApp:
         if self.snapshot and not self._is_animating:
             self._draw_app_list(1.0)
 
-    def _get_active_list_data(self) -> tuple[list[dict], dict[str, list[tuple[str, str, int]]]]:
+    def _get_full_list_data(self) -> tuple[list[dict], dict[str, list[tuple[str, str, int]]]]:
         if not self.snapshot:
             return [], {}
         if self.list_mode == "week":
-            return (
-                self.snapshot.get("weekly_items", []),
-                self.snapshot.get("weekly_window_breakdown", {}),
-            )
-        return (
-            self.snapshot.get("daily_items", []),
-            self.snapshot.get("window_breakdown", {}),
-        )
+            return self.snapshot["weekly_items"], self.snapshot["weekly_window_breakdown"]
+        return self.snapshot["daily_items"], self.snapshot["window_breakdown"]
+
+    def _get_active_list_data(self) -> tuple[list[dict], dict[str, list[tuple[str, str, int]]]]:
+        """Danh sách đang hiện: tất cả, hoặc chỉ các mục khớp với ô tìm kiếm."""
+        items, breakdown_map = self._get_full_list_data()
+        words = fold_text(self.search_var.get()).split()
+        if not words:
+            return items, breakdown_map
+        query = " ".join(words)
+        if self._list_filter[0] is items and self._list_filter[1] == query:
+            return self._list_filter[2:]
+
+        def matches(text: str) -> bool:
+            folded = fold_text(text)
+            return all(word in folded for word in words)
+
+        found, found_subs = [], {}
+        for item in items:
+            key = item["key"]
+            subs = breakdown_map.get(key)
+            if matches(item["name"]):
+                found.append(item)
+            elif subs and (subs := [sub for sub in subs if matches(sub[0])]):
+                found.append(item)  # Tên cửa sổ bên trong khớp: chỉ giữ các cửa sổ đó
+            else:
+                continue
+            if subs:
+                found_subs[key] = subs
+        self._list_filter = (items, query, found, found_subs)
+        return found, found_subs
+
+    def _on_search_changed(self, *_args):
+        if self.search_var.get():
+            self.search_hint.place_forget()
+            self.search_clear.pack(side="right", padx=(0, 8), before=self.search_entry)
+        else:
+            self.search_hint.place(x=0, rely=0.5, anchor="w")
+            self.search_clear.pack_forget()
+        self.hovered_target = None
+        self.app_canvas.yview_moveto(0)
+        self._draw_app_list(self._list_progress)
+
+    def _clear_search(self, _event=None):
+        self.search_var.set("")
+        self.app_canvas.focus_set()
+
+    def _focus_search(self, _event=None):
+        self.search_entry.focus_set()
+        self.search_entry.select_range(0, "end")
+
+    def _set_table_title(self, *choices: str):
+        """Hiện câu dài nhất còn vừa chỗ bên trái các nút."""
+        bar = self.bottom_bar
+        room = bar.winfo_width() - 8
+        if self._layout_mode != "compact":
+            room -= sum(w.winfo_reqwidth() + 8 for w in bar.pack_slaves() if w is not self.table_title)
+        set_widget(self.table_title, text=fit_text(self.table_title, *choices, width=max(room, 1)))
 
     def _update_bottom_header_and_buttons(self):
         t = THEMES[self.theme_name]
-        if hasattr(self, "list_day_btn") and hasattr(self, "list_week_btn"):
-            if self.list_mode == "week":
-                self.list_week_btn.configure(bg=t["accent"], fg="#FFFFFF")
-                self.list_day_btn.configure(bg=t["pill"], fg=t["fg"])
-            else:
-                self.list_day_btn.configure(bg=t["accent"], fg="#FFFFFF")
-                self.list_week_btn.configure(bg=t["pill"], fg=t["fg"])
+        by_week = self.list_mode == "week"
+        for button, active in ((self.list_week_btn, by_week), (self.list_day_btn, not by_week)):
+            button.configure(bg=t["accent"] if active else t["pill"], fg="#FFFFFF" if active else t["fg"])
 
-        if not hasattr(self, "table_title"):
+        hint = " (Bấm vào mục để xem chi tiết)"
+        if by_week and not self.snapshot:
+            self._set_table_title("Ứng dụng & Trang web theo tuần")
             return
-
-        if self.list_mode == "week":
-            if self.snapshot:
-                monday = self.snapshot["monday"]
-                sunday = self.snapshot["sunday"]
-                iso_week = monday.isocalendar()[1]
-                week_tag = "tuần này" if self.week_offset == 0 else f"tuần {iso_week}"
-                if self._shows_seven_weeks():
-                    week_tag = self._period_name().lower()
-                    monday, sunday = self._period_bounds()
-                if self._layout_mode == "compact":
-                    set_widget(
-                        self.table_title, text=f"Ứng dụng & Web {week_tag} ({monday.strftime('%d/%m')} - {sunday.strftime('%d/%m/%Y')})"
-                    )
-                else:
-                    # Bỏ phần hướng dẫn khi không đủ chỗ, nếu không tiêu đề che mất nút "Theo ngày"
-                    roomy = self.root.winfo_width() >= 1000 and not self._shows_seven_weeks()
-                    set_widget(
-                        self.table_title, text=(
-                            f"Ứng dụng & Trang web {week_tag} "
-                            f"(Từ {monday.strftime('%d/%m/%Y')} đến {sunday.strftime('%d/%m/%Y')})"
-                            f"{' (Bấm vào mục để xem chi tiết)' if roomy else ''}"
-                        )
-                    )
-            else:
-                set_widget(self.table_title, text="Ứng dụng & Trang web theo tuần")
+        first = last = date.fromisoformat(self.selected_date)
+        if by_week:
+            first, last = self._period_bounds()
+        if first == last:
+            self._set_table_title(
+                f"Ứng dụng & Trang web ngày {first:%d/%m/%Y}{hint}",
+                f"Ứng dụng & Trang web ngày {first:%d/%m/%Y}",
+                f"Ứng dụng & Web ngày {first:%d/%m/%Y}",
+            )
+            return
+        snap = self.snapshot
+        if snap["range"]:
+            name = "" if snap["pick"] else range_name(*snap["range"], datetime.now().date()).lower()
+        elif self._shows_seven_weeks():
+            name = self._period_name().lower()
         else:
-            sel_short = datetime.strptime(self.selected_date, "%Y-%m-%d").strftime("%d/%m")
-            if self._layout_mode == "compact":
-                set_widget(self.table_title, text=f"Ứng dụng & Web ngày {sel_short}")
-            else:
-                set_widget(
-                    self.table_title, text=f"Ứng dụng & Trang web ngày {sel_short} (Bấm vào mục để xem chi tiết)"
-                )
+            name = "tuần này" if self.week_offset == 0 else f"tuần {first.isocalendar()[1]}"
+        name = f" {name}" if name else ""
+        long = f"Ứng dụng & Trang web{name} (Từ {first:%d/%m/%Y} đến {last:%d/%m/%Y})"
+        short = f"Ứng dụng & Web{name}"
+        self._set_table_title(long + hint, long, f"{short} ({format_range(first, last)})", short)
 
     def set_mid_chart_mode(self, mode: str):
         if mode == self.mid_chart_mode:
             return
         if mode == "app" and not self.selected_app_exe and not (self.snapshot and self.snapshot["unselected"]):
-            active_items, _ = self._get_active_list_data()
+            active_items, _ = self._get_full_list_data()
             if active_items:
                 first = active_items[0]
                 self._ensure_item_icons(first)  # Để biết màu của mục trước khi vẽ cột
@@ -2065,38 +2438,19 @@ class ActionDashApp:
         app_exe = self.selected_app_exe
         snap = self.snapshot  # Giữ lại: cửa sổ có thể bị ẩn (xóa snapshot) trong lúc đang đọc
         radar_range = snap["radar_range"]
-        radar_hourly_map = snap["radar_hourly_map"]
 
         def worker():
             try:
-                app_hourly, estimated = (
-                    get_item_hourly_map(self.db, radar_range[0], app_exe, radar_range[1])
-                    if app_exe
-                    else (radar_hourly_map, False)
-                )
-
-                app_week = []
-                if app_exe:
-                    by_date = snap["daily_items_by_date"]
-                    for d, d_lbl, _ in snap["period_rows"]:
-                        sec_for_day = sum(
-                            it["seconds"] for it in by_date.get(d, []) if it["key"] == app_exe
-                        )
-                        app_week.append((d, d_lbl, sec_for_day))
-                app_streak = get_item_streak(self.db, app_exe) if app_exe else (0, 0, "")
+                details = self._read_item_details(app_exe, snap)
 
                 def apply_mid():
                     if not self.snapshot or self.selected_app_exe != app_exe:
                         return  # Đã chọn mục khác, lượt đọc của mục đó sẽ cập nhật
-                    if self.snapshot["radar_range"] != radar_range:
+                    if self.snapshot["radar_range"] != radar_range or self.snapshot["range"] != snap["range"]:
                         # Vừa chuyển sang ngày/tuần khác trong lúc đang đọc: đọc lại cho đúng khoảng mới
                         self._load_selected_app_only(animate_mid)
                         return
-                    self.snapshot["app_hourly_map"] = app_hourly
-                    self.snapshot["app_hourly_estimated"] = estimated
-                    self.snapshot["app_week_rows"] = app_week
-                    self.snapshot["app_streak"] = app_streak
-                    self.snapshot["app_key"] = app_exe
+                    self.snapshot.update(details)
                     self._update_usage_cards(raw_t=1.0, eased_t=1.0)
                     if animate_mid:
                         self._start_mid_animation()
@@ -2230,18 +2584,13 @@ class ActionDashApp:
             self.donut_week_btn.configure(bg=t["accent"], fg="#FFFFFF")
             self.donut_day_btn.configure(bg=t["pill"], fg=t["fg"])
             base_items = snap["weekly_items"]
-            monday = snap["monday"]
-            sunday = snap["sunday"]
-            if self._shows_seven_weeks():
-                monday, sunday = self._period_bounds()
-            badge_text = self._period_name().upper() if self._period_is_current() else f"{monday.strftime('%d/%m')}-{sunday.strftime('%d/%m')}"
+            badge_text = self._period_tag()
         else:
             self.donut_day_btn.configure(bg=t["accent"], fg="#FFFFFF")
             self.donut_week_btn.configure(bg=t["pill"], fg=t["fg"])
             base_items = snap["daily_items"]
             today_str = datetime.now().strftime("%Y-%m-%d")
-            sel_short = datetime.strptime(self.selected_date, "%Y-%m-%d").strftime("%d/%m")
-            badge_text = "HÔM NAY" if self.selected_date == today_str else sel_short
+            badge_text = "HÔM NAY" if self.selected_date == today_str else self._selected_day_text()
 
         items = [it for it in base_items if it.get("is_web")] if self.donut_scope == "web" else base_items
         total_sec = sum(it["seconds"] for it in items)
@@ -2286,12 +2635,13 @@ class ActionDashApp:
         self.title_lbl.pack(side="left")
 
         self.status_lbl = tk.Label(
-            self.header_left, text="● Đang theo dõi: ...", font=("Segoe UI", 10)
+            self.header_left, text="● Đang theo dõi: ...", font=("Segoe UI", 10), anchor="w"
         )
         self.status_lbl.pack(side="left", padx=14)
 
         self.header_right = tk.Frame(self.header)
         self.header_right.pack(side="right")
+        self.header_row_frames = [tk.Frame(self.header_right) for _ in range(5)]
 
         self.theme_btn = RoundButton(
             self.header_right,
@@ -2303,7 +2653,6 @@ class ActionDashApp:
             cursor="hand2",
             command=self.toggle_theme,
         )
-        self.theme_btn.pack(side="right")
 
         autostart_text = f"Cùng Win: {'BẬT' if is_autostart_enabled() else 'TẮT'}"
         self.autostart_btn = RoundButton(
@@ -2316,7 +2665,6 @@ class ActionDashApp:
             cursor="hand2",
             command=self.toggle_autostart,
         )
-        self.autostart_btn.pack(side="right", padx=6)
 
         self.refresh_btn = RoundButton(
             self.header_right,
@@ -2328,7 +2676,6 @@ class ActionDashApp:
             cursor="hand2",
             command=lambda: self.request_data_load(animate=True, force_refresh=True),
         )
-        self.refresh_btn.pack(side="right")
 
         # Nút Xuất báo cáo Excel
         self.export_btn = RoundButton(
@@ -2341,7 +2688,18 @@ class ActionDashApp:
             cursor="hand2",
             command=self._export_excel,
         )
-        self.export_btn.pack(side="right", padx=(0, 6))
+
+        # Nút xuất ảnh tổng kết tuần / tháng
+        self.recap_btn = RoundButton(
+            self.header_right,
+            text="🎁 Tổng kết",
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            command=self._show_recap_menu,
+        )
 
         # Nút sao lưu / khôi phục toàn bộ dữ liệu bằng tệp .zip
         self.backup_btn = RoundButton(
@@ -2354,7 +2712,6 @@ class ActionDashApp:
             cursor="hand2",
             command=self._show_backup_menu,
         )
-        self.backup_btn.pack(side="right", padx=(0, 6))
 
         # Nút mở cài đặt Lịch & Whitelist Focus Mode
         self.focus_schedule_btn = RoundButton(
@@ -2367,7 +2724,6 @@ class ActionDashApp:
             cursor="hand2",
             command=self._open_focus_window,
         )
-        self.focus_schedule_btn.pack(side="right", padx=(0, 6))
 
         # Nút Bật / Tắt nhanh Focus Mode
         self.focus_toggle_btn = RoundButton(
@@ -2380,7 +2736,10 @@ class ActionDashApp:
             cursor="hand2",
             command=self._toggle_focus_quick,
         )
-        self.focus_toggle_btn.pack(side="right", padx=(0, 6))
+        self.header_buttons = [
+            self.focus_toggle_btn, self.focus_schedule_btn, self.backup_btn, self.recap_btn,
+            self.export_btn, self.refresh_btn, self.autostart_btn, self.theme_btn,
+        ]
         self._update_focus_btn_style()
 
         # --- 4 Thẻ KPI ---
@@ -2500,6 +2859,7 @@ class ActionDashApp:
         m_widget.configure(cursor="crosshair")
         m_widget.pack(fill="both", expand=True)
         m_widget.bind("<Leave>", self._on_mid_leave)
+        self.canvas_mid.mpl_connect("button_press_event", self._on_mid_click)
         self.canvas_mid.mpl_connect("motion_notify_event", self._on_mid_hover)
         self.canvas_mid.mpl_connect("axes_leave_event", self._on_mid_leave)
 
@@ -2613,6 +2973,26 @@ class ActionDashApp:
         )
         self.list_day_btn.pack(side="right", padx=(0, 4))
 
+        # Ô tìm kiếm: cửa sổ rộng thì nằm cùng hàng với các nút, hẹp thì xuống hàng riêng
+        self.search_box = tk.Frame(self.bottom_frame, highlightthickness=1)
+        self.search_icon = tk.Label(self.search_box, text="🔍", font=("Segoe UI", 9), cursor="xterm")
+        self.search_icon.pack(side="left", padx=(8, 4))
+        self.search_var = tk.StringVar(self.root)
+        self.search_entry = tk.Entry(
+            self.search_box, textvariable=self.search_var, font=("Segoe UI", 10), relief="flat", bd=0, width=22
+        )
+        self.search_entry.pack(side="left", fill="both", expand=True, pady=3)
+        self.search_hint = tk.Label(
+            self.search_entry, text="Tìm ứng dụng, trang web", font=("Segoe UI", 9), bd=0, pady=0, cursor="xterm"
+        )
+        self.search_hint.place(x=0, rely=0.5, anchor="w")
+        self.search_clear = tk.Label(self.search_box, text="✕", font=("Segoe UI", 9), cursor="hand2")
+        for part in (self.search_icon, self.search_hint):
+            part.bind("<Button-1>", self._focus_search)
+        self.search_clear.bind("<Button-1>", self._clear_search)
+        self.search_entry.bind("<Escape>", self._clear_search)
+        self.root.bind("<Control-f>", self._focus_search)
+
         self.list_container = tk.Frame(self.bottom_frame, highlightthickness=1, height=280)
         self.list_container.pack(fill="both", expand=True)
         self.list_container.pack_propagate(False)
@@ -2624,6 +3004,7 @@ class ActionDashApp:
         self.app_scrollbar.pack(side="right", fill="y")
         self.app_canvas.pack(side="left", fill="both", expand=True)
 
+        self.search_var.trace_add("write", self._on_search_changed)
         self.app_canvas.bind("<Button-1>", self._on_app_list_click)
         self.app_canvas.bind("<Motion>", self._on_app_list_hover)
         self.app_canvas.bind("<Leave>", self._on_app_list_leave)
@@ -2631,6 +3012,7 @@ class ActionDashApp:
 
         for box in (self.week_box, self.mid_box, self.donut_box, self.list_container):
             round_corners(box, 12)
+        round_corners(self.search_box, 8)
         for card in self.cards:
             round_corners(card[0], 12)
         round_corners(self.donut_badge, 5)
@@ -2682,24 +3064,43 @@ class ActionDashApp:
         if not self._redraw_paused:
             self._draw_app_list(1.0)
 
-    def _layout_header(self, stacked: bool, narrow: bool):
-        """Khi không đủ chỗ, hàng nút nằm riêng bên dưới tiêu đề để không nút nào bị cắt."""
-        if self._header_layout == (stacked, narrow):
+    def _layout_header(self, width: int, narrow: bool):
+        """Không đủ chỗ thì hàng nút nằm riêng dưới tiêu đề, hẹp nữa thì tự xuống dòng để không nút nào bị cắt."""
+        stacked = width < 1460
+        if self._header_layout != (stacked, narrow):
+            self._header_layout = (stacked, narrow)
+            for btn in self.header_buttons:
+                btn.configure(padx=4 if narrow else 10)
+            for btn, btn_text in ((self.backup_btn, self._backup_btn_text), (self.recap_btn, self._recap_btn_text)):
+                if str(btn["state"]) == "normal":
+                    btn.config(text=btn_text())
+            self.title_lbl.config(font=("Segoe UI", 14 if narrow else 16, "bold"))
+            self.header_left.pack_forget()
+            self.header_right.pack_forget()
+            if stacked:
+                self.header_left.pack(fill="x", anchor="w")
+                self.header_right.pack(anchor="w", pady=(6, 0))
+            else:
+                self.header_right.pack(side="right")
+                self.header_left.pack(side="left", fill="x", expand=True)
+
+        rows, used = [[]], 0
+        for btn in self.header_buttons:
+            btn_width = btn.winfo_reqwidth() + 6
+            if stacked and rows[-1] and used + btn_width > width - 32:
+                rows.append([])
+                used = 0
+            rows[-1].append(btn)
+            used += btn_width
+        if rows == self._header_rows:
             return
-        self._header_layout = (stacked, narrow)
-        for btn in self.header_right.winfo_children():
-            btn.configure(padx=4 if narrow else 10)
-        if str(self.backup_btn["state"]) == "normal":
-            self.backup_btn.config(text=self._backup_btn_text())
-        self.title_lbl.config(font=("Segoe UI", 14 if narrow else 16, "bold"))
-        self.header_left.pack_forget()
-        self.header_right.pack_forget()
-        if stacked:
-            self.header_left.pack(fill="x", anchor="w")
-            self.header_right.pack(anchor="w", pady=(6, 0))
-        else:
-            self.header_right.pack(side="right")
-            self.header_left.pack(side="left", fill="x", expand=True)
+        self._header_rows = rows
+        for frame in self.header_row_frames:
+            frame.pack_forget()
+        for frame, buttons in zip(self.header_row_frames, rows):
+            frame.pack(anchor="w", pady=(0, 4 if buttons is not rows[-1] else 0))
+            for btn in buttons:
+                btn.pack(in_=frame, side="left", padx=(0, 6))
 
     def _apply_responsive_layout(self, width: int, height: int = 800):
         if width >= 1140:
@@ -2710,8 +3111,8 @@ class ActionDashApp:
             mode = "compact"
 
         # Điều chỉnh chiều cao khung danh sách dưới cùng cho vừa khít màn hình lớn hoặc thoáng khi thu nhỏ
-        header_stacked = width < 1350
-        self._layout_header(header_stacked, narrow=mode != "wide")
+        self._layout_header(width, narrow=mode != "wide")
+        header_stacked = self._header_layout[0]
         if mode == "wide":
             list_h = max(230, height - (520 if header_stacked else 475))
         else:
@@ -2722,6 +3123,14 @@ class ActionDashApp:
             return
 
         self._layout_mode = mode
+        if mode == "wide":
+            self.search_box.pack(in_=self.bottom_bar, side="right", padx=(8, 10), fill="y")
+        else:
+            self.search_box.pack(in_=self.bottom_frame, side="top", fill="x", pady=(0, 6), before=self.list_container)
+        if mode == "compact":  # Tiêu đề nằm riêng một dòng, nếu không chỉ còn chỗ cho vài chữ
+            self.table_title.pack(side="top", fill="x", expand=False, pady=(0, 4), before=self.limit_btn)
+        else:
+            self.table_title.pack(side="left", fill="x", expand=True, pady=0, before=self.limit_btn)
 
         # 2. Lưới 4 thẻ KPI: 4x1 (wide), 2x2 (medium), 1x4 (compact)
         # "uniform" giữ các cột theo tỷ lệ cố định; nếu không, chữ dài ngắn khác nhau sẽ đẩy các thẻ xê dịch và để lại vệt
@@ -2858,6 +3267,7 @@ class ActionDashApp:
                 self._render_donut_section(raw_t=1.0, eased_t=1.0)
 
     def _on_app_list_click(self, event):
+        self.app_canvas.focus_set()  # Rời ô tìm kiếm
         items, breakdown_map = self._get_active_list_data()
         if not items:
             return
@@ -2931,7 +3341,8 @@ class ActionDashApp:
 
         self.header.configure(bg=t["bg"])
         self.header_left.configure(bg=t["bg"])
-        self.header_right.configure(bg=t["bg"])
+        for frame in (self.header_right, *self.header_row_frames):
+            frame.configure(bg=t["bg"])
         self.title_lbl.configure(bg=t["bg"], fg=t["fg"])
         self.status_lbl.configure(bg=t["bg"], fg=t["accent2"])
 
@@ -2941,6 +3352,7 @@ class ActionDashApp:
             self.refresh_btn,
             self.limit_btn,
             self.export_btn,
+            self.recap_btn,
             self.backup_btn,
             self.focus_schedule_btn,
         ):
@@ -2995,6 +3407,10 @@ class ActionDashApp:
         self.bottom_frame.configure(bg=t["bg"])
         self.bottom_bar.configure(bg=t["bg"])
         self.table_title.configure(bg=t["bg"], fg=t["fg"])
+        self.search_box.configure(bg=t["card"], highlightbackground=t["border"])
+        self.search_entry.configure(bg=t["card"], fg=t["fg"], insertbackground=t["fg"], selectbackground=t["accent"])
+        for part in (self.search_icon, self.search_hint, self.search_clear):
+            part.configure(bg=t["card"], fg=t["sub_fg"])
         self.list_container.configure(bg=t["card"], highlightbackground=t["border"])
         self.app_canvas.configure(bg=t["card"])
         self._update_bottom_header_and_buttons()
@@ -3008,8 +3424,6 @@ class ActionDashApp:
         t = THEMES[self.theme_name]
         snap = self.snapshot
         weekly_rows = snap["weekly_rows"]
-        monday = snap["monday"]
-        sunday = snap["sunday"]
         daily_items = snap["daily_items"]
         overall_hourly_map = snap["overall_hourly_map"]
 
@@ -3017,30 +3431,31 @@ class ActionDashApp:
         if unselected:  # Các thẻ số liệu cũng tính cho cả khoảng thay vì một ngày
             daily_items = snap["weekly_items"]
             overall_hourly_map = snap["radar_hourly_map"]
-            period_start, period_end = self._period_bounds()
             no_data_note = "Chưa có dữ liệu trong khoảng này"
-            top_tag = self._period_name().upper() if self._period_is_current() else f"{period_start:%d/%m} - {period_end:%d/%m}"
+            top_tag = self._period_tag()
         else:
-            sel_short = datetime.strptime(self.selected_date, "%Y-%m-%d").strftime("%d/%m")
-            no_data_note = f"Chưa có dữ liệu ngày {sel_short}"
-            top_tag = sel_short
+            top_tag = self._selected_day_text()
+            no_data_note = f"Chưa có dữ liệu ngày {top_tag}"
         total_day_sec = sum(it["seconds"] for it in daily_items)
 
-        week_prefix = self._week_prefix()
-        recent_weeks = snap.get("recent_weeks")
-        if recent_weeks:
-            first = datetime.strptime(recent_weeks[0][1], "%Y-%m-%d")
-            last = datetime.strptime(recent_weeks[-1][1], "%Y-%m-%d") + timedelta(days=6)
+        recent_weeks, shown_range = snap["recent_weeks"], snap["range"]
+        today = datetime.now().date()
+        if shown_range:
+            set_widget(self.week_title, text=range_name(*shown_range, today) or "Khoảng ngày")
+            hint = "Bấm cột để xem ngày" if snap["daily_bars"] else "Bấm cột để xem riêng"
+            set_widget(self.week_sub_lbl, text=f"{format_range(*shown_range)} • {hint}")
+            at_newest = shown_range[1] >= today
+        elif recent_weeks:
+            first = date.fromisoformat(recent_weeks[0][1])
+            last = date.fromisoformat(recent_weeks[-1][1]) + timedelta(days=6)
             set_widget(self.week_title, text="7 tuần gần nhất" if recent_weeks[-1][0] == 0 else "7 tuần trước đó")
-            set_widget(self.week_sub_lbl, text=f"{first:%d/%m} - {last:%d/%m} • Bấm cột để xem tuần")
+            set_widget(self.week_sub_lbl, text=f"{format_range(first, last)} • Bấm cột để xem tuần")
+            at_newest = (recent_weeks[-1][0] if unselected else self.week_offset) >= 0
         else:
-            set_widget(self.week_title, text=f"{week_prefix} (T2 - CN)")
-            set_widget(self.week_sub_lbl, text=f"{monday.strftime('%d/%m')} - {sunday.strftime('%d/%m')} • Bấm cột để xem ngày")
-        newest_shown = recent_weeks[-1][0] if recent_weeks and unselected else self.week_offset
-        set_widget(self.next_week_btn, state="disabled" if newest_shown >= 0 else "normal")
-
-        max_kpi_sub = 38 if self._layout_mode != "wide" else 34
-        max_kpi_val = 24 if self._layout_mode != "wide" else 20
+            set_widget(self.week_title, text=f"{self._week_prefix()} (T2 - CN)")
+            set_widget(self.week_sub_lbl, text=f"{format_range(snap['monday'], snap['sunday'])} • Bấm cột để xem ngày")
+            at_newest = self.week_offset >= 0
+        set_widget(self.next_week_btn, state="disabled" if at_newest else "normal")
 
         # 1. KPI Cards
         self._update_usage_cards(raw_t=raw_t, eased_t=eased_t)
@@ -3049,31 +3464,38 @@ class ActionDashApp:
         overall_peak_sec = overall_hourly_map[overall_peak_hour]
         if overall_peak_sec > 0:
             set_widget(self.cards[2][2], text=f"{overall_peak_hour:02d}:00 - {overall_peak_hour + 1:02d}:00")
-            set_widget(self.cards[2][3], text=truncate_text(f"{format_vn_natural(overall_peak_sec)} ({format_vn_hour_name(overall_peak_hour)})", max_kpi_sub))
+            set_widget(self.cards[2][3], text=fit_text(self.cards[2][3], f"{format_vn_natural(overall_peak_sec)} ({format_vn_hour_name(overall_peak_hour)})"))
         else:
             set_widget(self.cards[2][2], text="--:--")
-            set_widget(self.cards[2][3], text=no_data_note)
+            set_widget(self.cards[2][3], text=fit_text(self.cards[2][3], no_data_note))
 
         if daily_items and total_day_sec > 0:
             top_item = daily_items[0]
             top_pct = top_item["seconds"] / total_day_sec * 100
-            set_widget(self.cards[3][1], text=f"DÙNG NHIỀU NHẤT ({top_tag})")
-            set_widget(self.cards[3][2], text=truncate_text(top_item["name"], max_kpi_val))
-            set_widget(self.cards[3][3], text=truncate_text(f"{format_vn_natural(top_item['seconds'])} ({top_pct:.0f}%) • {top_item['category']}", max_kpi_sub))
+            set_widget(self.cards[3][1], text=fit_text(self.cards[3][1], f"DÙNG NHIỀU NHẤT ({top_tag})", f"NHIỀU NHẤT {top_tag}", top_tag))
+            set_widget(self.cards[3][2], text=fit_text(self.cards[3][2], top_item["name"]))
+            set_widget(self.cards[3][3], text=fit_text(
+                self.cards[3][3], f"{format_vn_natural(top_item['seconds'])} ({top_pct:.0f}%) • {top_item['category']}"
+            ))
         else:
-            set_widget(self.cards[3][1], text=f"DÙNG NHIỀU NHẤT ({top_tag})")
+            set_widget(self.cards[3][1], text=fit_text(self.cards[3][1], f"DÙNG NHIỀU NHẤT ({top_tag})", f"NHIỀU NHẤT {top_tag}", top_tag))
             set_widget(self.cards[3][2], text="Chưa có")
             set_widget(self.cards[3][3], text="Không có hoạt động" if unselected else "Không có hoạt động trong ngày")
 
         # 2. Biểu đồ cột Tuần
-        shown_bars = ("weeks", recent_weeks[0][1]) if recent_weeks else ("days", monday)
+        shown_bars = ("range", *shown_range) if shown_range else (
+            ("weeks", recent_weeks[0][1]) if recent_weeks else ("days", snap["monday"])
+        )
         week_t = self._progress_for("week", shown_bars, eased_t, self._anim_start_time)
-        if recent_weeks:
+        if shown_range:
+            self._draw_weekly_bar_chart(t, snap["range_bars"], week_t, snap["pick"], eased_t < 1.0)
+        elif recent_weeks:
             week_bars, last_month = [], None
             for off, day, sec in recent_weeks:
-                month = int(day[5:7])
+                monday = date.fromisoformat(day)
+                month = f"{monday.month}/{monday.year}"
                 # Chỉ ghi tháng khi sang tháng mới để các nhãn không dính nhau
-                label = f"{int(day[8:10])}\n" + (f"thg {month}" if month != last_month else "")
+                label = f"{monday.day}\n" + (month if month != last_month else "")
                 last_month = month
                 week_bars.append((off, label, sec))
             self._draw_weekly_bar_chart(t, week_bars, week_t, None if unselected else self.week_offset, eased_t < 1.0)
@@ -3105,14 +3527,15 @@ class ActionDashApp:
         if app_key and snap["app_key"] != app_key:
             return  # Số liệu của mục vừa chọn đang được đọc, giữ nguyên thẻ để không hiện nhầm
 
-        monday, sunday = snap["monday"], snap["sunday"]
         # Con số trung bình chỉ chạy hiệu ứng khi đổi tuần, không chạy khi đổi ngày hay chọn mục khác
         period_rows = snap["period_rows"]
+        app_rows = snap["app_week_rows"]
+        vs_range = bool(snap["pick"] and snap["daily_bars"])
+        if vs_range:  # Chọn một ngày thì vẫn tính trung bình của cả khoảng
+            period_rows, app_rows = snap["range_bars"], snap["app_range_bars"]
         avg_t = self._progress_for(
             "average", (app_key, period_rows[0][0], len(period_rows)), eased_t, self._anim_start_time
         )
-        max_sub = 38 if self._layout_mode != "wide" else 34
-
         def average(rows):
             used = [r[2] for r in rows if r[2] > 0]
             return int(sum(used) / len(used)) if used else 0, len(used)
@@ -3120,46 +3543,53 @@ class ActionDashApp:
         if app_key:
             name = truncate_text(self.selected_app_name or app_key, 14)
             current, longest, last_day = snap["app_streak"]
-            avg_sec, days = average(snap["app_week_rows"])
-            week = {0: "TUẦN NÀY", -1: "TUẦN TRƯỚC"}.get(self.week_offset, f"{monday:%d/%m} - {sunday:%d/%m}")
+            avg_sec, days = average(app_rows)
+            dates = format_range(*self._period_bounds())
+            week = {0: "TUẦN NÀY", -1: "TUẦN TRƯỚC"}.get(self.week_offset, dates)
             unused_note = "Không dùng tuần này" if self.week_offset == 0 else "Không dùng tuần đó"
-            if self._shows_seven_weeks():
-                first, last = self._period_bounds()
-                week = "7 TUẦN" if self._period_is_current() else f"{first:%d/%m} - {last:%d/%m}"
+            if snap["range"]:
+                week, unused_note = self._period_tag(), "Không dùng trong khoảng này"
+                if vs_range:
+                    week = dates = format_range(*snap["range"])
+            elif self._shows_seven_weeks():
+                week = "7 TUẦN" if self._period_is_current() else dates
                 unused_note = "Không dùng trong 7 tuần"
             streak_note = f"Dài nhất {longest} ngày" if current else (
-                f"Dùng gần nhất {last_day[8:10]}/{last_day[5:7]}" if last_day else "Chưa có dữ liệu"
+                f"Dùng gần nhất {date.fromisoformat(last_day):%d/%m/%Y}" if last_day else "Chưa có dữ liệu"
             )
             texts = (
                 ("CHUỖI SỬ DỤNG LIÊN TIẾP HIỆN TẠI", f"{current} ngày", f"{name} • {streak_note}"),
                 (
-                    f"MỨC SỬ DỤNG TRUNG BÌNH {week}",
+                    f"{'TRUNG BÌNH' if week == dates else 'MỨC SỬ DỤNG TRUNG BÌNH'} {week}",
                     format_duration(int(round(avg_sec * avg_t))),
                     f"{name} • {f'{days} ngày có dùng' if days else unused_note}",
                 ),
             )
         elif snap["unselected"]:
             items = snap["weekly_items"]
-            first, last = self._period_bounds()
-            dates = f"{first:%d/%m} - {last:%d/%m}"
             total_sec = sum(it["seconds"] for it in items)
             web_count = sum(1 for it in items if it.get("is_web"))
             avg_sec, days = average(period_rows)
+            avg_note = f"{days} ngày có dùng • {format_range(*self._period_bounds())}"
+            if vs_range:
+                diff_pct = (total_sec - avg_sec) / avg_sec * 100 if avg_sec > 0 else 0
+                avg_note = f"{self._period_name()}: {diff_pct:+.0f}% so với TB"
             texts = (
                 (
-                    f"THỜI GIAN MÀN HÌNH ({self._period_name().upper() if self._period_is_current() else dates})",
+                    f"THỜI GIAN MÀN HÌNH ({self._period_tag()})",
                     "0.0h" if raw_t == 0 else format_duration(int(round(total_sec * eased_t))),
                     f"{len(items) - web_count} ứng dụng & {web_count} trang web",
                 ),
                 (
-                    "TRUNG BÌNH MỖI NGÀY (7 TUẦN)" if self._shows_seven_weeks() else "TRUNG BÌNH TUẦN (T2 - CN)",
+                    "TRUNG BÌNH MỖI NGÀY (7 TUẦN)" if self._shows_seven_weeks()
+                    else "TRUNG BÌNH MỖI NGÀY" if snap["range"] else "TRUNG BÌNH TUẦN (T2 - CN)",
                     format_duration(int(round(avg_sec * avg_t))) if avg_t > 0 else "0.0h",
-                    f"{days} ngày có dùng ({dates})",
+                    avg_note,
                 ),
             )
         else:
             items = snap["daily_items"]
-            sel_short = datetime.strptime(self.selected_date, "%Y-%m-%d").strftime("%d/%m")
+            sel_short = self._selected_day_text()
             is_today = self.selected_date == datetime.now().strftime("%Y-%m-%d")
             total_sec = sum(it["seconds"] for it in items)
             web_count = sum(1 for it in items if it.get("is_web"))
@@ -3169,17 +3599,19 @@ class ActionDashApp:
                 (
                     f"THỜI GIAN MÀN HÌNH ({'HÔM NAY' if is_today else sel_short})",
                     "0.0h" if raw_t == 0 else format_duration(int(round(total_sec * eased_t))),
-                    f"{len(items) - web_count} ứng dụng & {web_count} trang web ({sel_short})",
+                    f"{len(items) - web_count} ứng dụng & {web_count} trang web",
                 ),
                 (
                     "TRUNG BÌNH TUẦN (T2 - CN)",
                     format_duration(int(round(avg_sec * avg_t))) if avg_t > 0 else "0.0h",
-                    f"Ngày {sel_short} {'+' if diff_pct >= 0 else ''}{diff_pct:.0f}% so với TB tuần",
+                    f"{sel_short}: {diff_pct:+.0f}% so với TB tuần",
                 ),
             )
         for (_, *labels), (title, value, sub) in zip(self.cards, texts):
-            for label, text in zip(labels, (title, value, truncate_text(sub, max_sub))):
-                set_widget(label, text=text)
+            for label, text in zip(labels, (title, value, sub)):
+                # Khoảng ngày vắt qua hai năm rất dài: bỏ bớt phần chữ đầu để vẫn thấy đủ năm
+                choices = (text, text.replace("THỜI GIAN MÀN HÌNH", "TỔNG")) if label is labels[0] else (text,)
+                set_widget(label, text=fit_text(label, *choices))
 
     def _week_prefix(self) -> str:
         if self.week_offset == 0:
@@ -3194,13 +3626,27 @@ class ActionDashApp:
         return self.snapshot["recent_weeks"][-1][0] == 0 if self._shows_seven_weeks() else self.week_offset == 0
 
     def _period_name(self) -> str:
+        """Tên của khoảng đang cộng dồn, vd. "Tuần này", "30 ngày qua"; không có tên thì ghi ngày tháng năm."""
+        snap = self.snapshot
+        if snap["range"]:
+            name = "" if snap["pick"] else range_name(*snap["range"], datetime.now().date())
+            return name or format_range(*self._period_bounds())
         if self._shows_seven_weeks():
             return "7 tuần gần nhất" if self._period_is_current() else "7 tuần trước đó"
         return self._week_prefix()
 
-    def _period_bounds(self) -> tuple[datetime, datetime]:
+    def _period_tag(self) -> str:
+        """Nhãn ngắn viết hoa cho thẻ số liệu: tên khoảng nếu là khoảng hiện tại, còn lại ghi ngày tháng năm."""
+        if self.snapshot["range"] or self._period_is_current():
+            return self._period_name().upper()
+        return format_range(*self._period_bounds())
+
+    def _period_bounds(self) -> tuple[date, date]:
         rows = self.snapshot["period_rows"]
-        return datetime.strptime(rows[0][0], "%Y-%m-%d"), datetime.strptime(rows[-1][0], "%Y-%m-%d")
+        return date.fromisoformat(rows[0][0]), date.fromisoformat(rows[-1][0])
+
+    def _selected_day_text(self) -> str:
+        return f"{date.fromisoformat(self.selected_date):%d/%m/%Y}"
 
     def _render_mid_chart(self, raw_t: float, eased_t: float):
         if self.root.state() == "withdrawn" or not self.snapshot:
@@ -3212,10 +3658,12 @@ class ActionDashApp:
             app_col = self._mid_bar_color(t)
             self.mode_app_btn.configure(bg=app_col, fg="#0F172A" if is_light_color(app_col) else "#FFFFFF")
             self.mode_radar_btn.configure(bg=t["pill"], fg=t["fg"])
+            set_widget(self.canvas_mid.get_tk_widget(), cursor="hand2")
             self._draw_app_weekly_bar_chart(t, eased_t)
         else:
             self.mode_radar_btn.configure(bg=t["radar"], fg="#FFFFFF")
             self.mode_app_btn.configure(bg=t["pill"], fg=t["fg"])
+            set_widget(self.canvas_mid.get_tk_widget(), cursor="crosshair")
 
             # Đang xem 7 tuần thì số giờ là tổng của cả tuần, ghi rõ tuần nào ở tiêu đề
             period = f" • {self._period_name()}" if snap["recent_weeks"] or snap["unselected"] else ""
@@ -3397,24 +3845,45 @@ class ActionDashApp:
             return resolve_visual_brand(self.selected_app_name or self.selected_app_exe, t)
         return t["accent"]  # Tổng của cả máy: cùng màu với biểu đồ tuần bên trái
 
+    def _mid_bar_rows(self) -> list[tuple]:
+        """Các cột của biểu đồ giữa: của mục đang chọn, hoặc của cả máy nếu không chọn mục nào."""
+        snap, has_app = self.snapshot, bool(self.selected_app_exe)
+        if snap["range"]:
+            return snap["app_range_bars" if has_app else "range_bars"]
+        return sum_by_weekday(snap["app_week_rows" if has_app else "period_rows"])
+
     def _draw_app_weekly_bar_chart(self, t: dict, eased_t: float):
-        """Thời gian theo từng ngày của mục đang chọn, hoặc của cả máy nếu không chọn mục nào."""
+        """Thời gian theo từng ngày của mục đang chọn; chọn một cột thì hiện ngày và số giờ của cột đó."""
         snap = self.snapshot
-        day_rows = snap["app_week_rows"] if self.selected_app_exe else snap["period_rows"]
-        first, last = self._period_bounds()
+        bar_rows = self._mid_bar_rows()
+        span = snap["range"] or self._period_bounds()
         # Cột chỉ mọc lại khi đổi ứng dụng hoặc đổi tuần; bấm sang ngày khác thì chỉ đường chấm trượt đi
         run_id, animated = max(self._anim_start_time, self._mid_anim_start_time), eased_t < 1.0
-        eased_t = self._progress_for("app_week", (self.selected_app_exe, first, last), eased_t, run_id)
-        total_sec = sum(r[2] for r in day_rows)
+        eased_t = self._progress_for("app_week", (self.selected_app_exe, *span), eased_t, run_id)
         bar_col = self._mid_bar_color(t)
         name = truncate_text(self.selected_app_name or self.selected_app_exe or "Tổng thiết bị", 24)
-        period = self._period_name() if self._shows_seven_weeks() else "Tuần này"
+        if snap["range"]:
+            period, selected = range_name(*span, datetime.now().date()) or "Khoảng ngày", snap["pick"]
+        else:
+            period = self._period_name()
+            selected = self.picked_weekday if snap["unselected"] else self.selected_date
         set_widget(self.mid_title, text=f"{period} • {name}")
-        set_widget(self.mid_sub_val_lbl, text=f"{first:%d/%m}-{last:%d/%m}", fg=bar_col)
-        set_widget(self.mid_sub_hour_lbl, text=f"  •  {format_vn_natural(int(total_sec * eased_t))}", fg=t["fg"])
 
-        bar_rows = sum_by_weekday(day_rows)
-        selected = None if snap["unselected"] else self.selected_date
+        def day_text(start: date, end: date) -> str:
+            return format_day(start) if start == end else format_range(start, end)
+
+        when, shown_sec = day_text(*span), sum(r[2] for r in bar_rows)
+        picked = next((r for r in bar_rows if r[0] == selected), None)
+        if picked:
+            key, _label, shown_sec = picked
+            if isinstance(key, int):
+                when = f"{WEEKDAY_NAMES[key]} (cộng 7 tuần)"
+            elif isinstance(key, str):
+                when = format_day(date.fromisoformat(key))
+            else:
+                when = day_text(*key)
+        set_widget(self.mid_sub_val_lbl, text=when, fg=bar_col)
+        set_widget(self.mid_sub_hour_lbl, text=f"  •  {format_vn_natural(int(shown_sec * eased_t))}", fg=t["fg"])
 
         def new_axes():
             self._radar_parts = None
@@ -3604,13 +4073,17 @@ class ActionDashApp:
 
         items, breakdown_map = self._get_active_list_data()
         if not self.snapshot or not items:
-            empty_period = "ngày này" if self.list_mode == "day" else "7 tuần này" if self._shows_seven_weeks() else "tuần này"
+            empty_period = "ngày này" if self.list_mode == "day" else "khoảng này" if self.custom_range else (
+                "7 tuần này" if self._shows_seven_weeks() else "tuần này"
+            )
             msg = "Đang tải dữ liệu..." if self.is_loading else f"Chưa có dữ liệu sử dụng trong {empty_period}"
+            if self._get_full_list_data()[0]:
+                msg = f"Không tìm thấy mục nào khớp với “{truncate_text(self.search_var.get().strip(), 40)}”"
             c.create_text(w / 2, h / 2, text=msg, fill=t["sub_fg"], font=("Segoe UI", 10))
             c.configure(scrollregion=(0, 0, w, h))
             return
 
-        total_period_sec = sum(it["seconds"] for it in items)
+        total_period_sec = sum(it["seconds"] for it in self._get_full_list_data()[0])
 
         row_h = 56
         sub_row_h = 44
@@ -3835,6 +4308,9 @@ class ActionDashApp:
     def _toggle_focus_quick(self):
         self.focus_manager.toggle_enabled()
         self._update_focus_btn_style()
+        win = getattr(self, "_focus_win", None)
+        if win is not None and win.winfo_exists():
+            win._refresh_header_status()
 
     def _update_focus_btn_style(self):
         if threading.current_thread() is not threading.main_thread():
@@ -3865,7 +4341,7 @@ class ActionDashApp:
         if win is not None and win.winfo_exists():
             win.lift()
             return
-        self._focus_win = FocusModeWindow(self.root, self.focus_manager)
+        self._focus_win = FocusModeWindow(self.root, self.focus_manager, self)
 
     def set_selected_app_limit(self):
         if not self.selected_app_exe:
@@ -3997,6 +4473,15 @@ class ActionDashApp:
         finally:
             self.root.after(5000, self._auto_refresh)  # Một lần lỗi không được làm dừng hẳn việc làm mới
 
+    def _view_needs_refresh(self) -> bool:
+        """Chỉ đọc lại số liệu khi khoảng đang xem có ngày hôm nay; quá khứ thì không đổi nữa."""
+        if self.snapshot is None:
+            return True
+        if self.custom_range:
+            start, end = self.custom_range
+            return start <= datetime.now().date() <= end and self._bg_tick_counter % 6 == 0
+        return (self._newest_week_of_page() if self.week_chart_mode == "weeks" else self.week_offset) == 0
+
     def _refresh_tick(self):
         self._bg_tick_counter += 1
         t_obj = getattr(self.tracker, "_thread", None)
@@ -4014,7 +4499,8 @@ class ActionDashApp:
                 self.status_lbl.config(
                     text=f"● Đang theo dõi: {sanitize_tk_text(self.tracker.current_app)}"
                 )
-                if not self._is_animating and not self._is_mid_animating and not self._is_donut_animating:
+                animating = self._is_animating or self._is_mid_animating or self._is_donut_animating
+                if not animating and self._view_needs_refresh():
                     self.request_data_load(animate=False, force_refresh=False)
 
 

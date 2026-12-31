@@ -25,6 +25,9 @@ except Exception:
 from PIL import Image, ImageDraw, ImageTk
 
 import dialogs
+from hotkeys import (
+    DEFAULT_HOTKEYS, MOD_ALT, MOD_CONTROL, MOD_SHIFT, clean_hotkeys, combo_from_key,
+)
 from rounded import RoundButton, canvas_round_rect, round_corners, round_window
 
 SCROLLBAR_COLORS = {"bg": "#1E1F22", "pill": "#5C6069", "border": "#80848E"}  # Cửa sổ Focus luôn nền tối
@@ -402,6 +405,8 @@ class FocusModeManager:
 
         self.enabled: bool = False
         self.force_now: bool = False
+        self.hotkeys_enabled: bool = True  # Công tắc chung của phím tắt toàn cục
+        self.hotkeys: dict[str, str] = dict(DEFAULT_HOTKEYS)
         self.schedules: list[dict] = []
         self.allowed_apps: list[str] = []
         self.app_labels: dict[str, str] = {}
@@ -432,6 +437,8 @@ class FocusModeManager:
         return {
             "enabled": False,
             "force_now": False,
+            "hotkeys_enabled": True,
+            "hotkeys": dict(DEFAULT_HOTKEYS),
             "pomo_focus_min": 25,
             "pomo_short_min": 5,
             "pomo_long_min": 15,
@@ -520,6 +527,8 @@ class FocusModeManager:
 
         self.enabled = bool(data.get("enabled", False))
         self.force_now = bool(data.get("force_now", False))
+        self.hotkeys_enabled = bool(data.get("hotkeys_enabled", True))
+        self.hotkeys = clean_hotkeys(data.get("hotkeys"))
         # Đọc an toàn: tệp focus_config.json sửa tay sai kiểu trước đây làm app crash lúc khởi động
         self.pomo_focus_min = max(1, min(180, _safe_int(data.get("pomo_focus_min"), 25)))
         self.pomo_short_min = max(1, min(60, _safe_int(data.get("pomo_short_min"), 5)))
@@ -554,6 +563,7 @@ class FocusModeManager:
         data.update(imported)
         data["enabled"] = enabled if prev is None else prev
         data["force_now"] = force_now
+        data["hotkeys_enabled"], data["hotkeys"] = self.hotkeys_enabled, self.hotkeys
         self._write_dict(data)
         self.load()
         self.enabled = enabled
@@ -581,6 +591,8 @@ class FocusModeManager:
         data = {
             "enabled": saved_enabled,
             "force_now": self.force_now,
+            "hotkeys_enabled": self.hotkeys_enabled,
+            "hotkeys": self.hotkeys,
             "pomo_focus_min": self.pomo_focus_min,
             "pomo_short_min": self.pomo_short_min,
             "pomo_long_min": self.pomo_long_min,
@@ -667,6 +679,13 @@ class FocusModeManager:
             self._pomo_after_id = None
         self._sync_focus_with_pomo_phase()
         self._notify_state_changed()
+
+    def toggle_pomo(self):
+        """Chạy tiếp nếu đang dừng, tạm dừng nếu đang chạy."""
+        if self.pomo_running:
+            self.pause_pomo()
+        else:
+            self.start_or_resume_pomo()
 
     def stop_pomo(self):
         self.pomo_running = False
@@ -763,9 +782,10 @@ class FocusModeManager:
         self.save()
 
         if show_toast and self._tk_root is not None:
-            self._show_pomo_toast(toast_title, toast_msg)
+            self.show_toast(toast_title, toast_msg)
 
-    def _show_pomo_toast(self, title: str, message: str):
+    def show_toast(self, title: str, message: str, accent: str | None = None, seconds: float = 6):
+        """Thông báo nhỏ ở góc màn hình, hiện được cả khi cửa sổ chính đang ẩn."""
         try:
             old = getattr(self, "_active_toast", None)
             if old is not None and old.winfo_exists():
@@ -780,7 +800,7 @@ class FocusModeManager:
             toast.attributes("-topmost", True)
             toast.configure(bg="#2B2D31", highlightbackground="#3B82F6", highlightthickness=2)
 
-            accent = "#059669" if self.pomo_phase == "focus" else "#D97706"
+            accent = accent or ("#059669" if self.pomo_phase == "focus" else "#D97706")
             bar = tk.Frame(toast, bg=accent, height=4)
             bar.pack(fill="x")
 
@@ -826,7 +846,7 @@ class FocusModeManager:
             sh = toast.winfo_screenheight()
             toast.geometry(f"{w}x{h}+{sw - w - 20}+{sh - h - 60}")
             round_window(toast)
-            toast.after(6000, lambda: toast.destroy() if toast.winfo_exists() else None)
+            toast.after(int(seconds * 1000), lambda: toast.destroy() if toast.winfo_exists() else None)
         except Exception:
             pass
 
@@ -1448,8 +1468,141 @@ class _IconPresetDropdown(tk.Frame):
         pop.focus_force()
 
 
+class _HotkeyBar(tk.Frame):
+    """Hàng chỉnh phím tắt: bấm vào ô rồi nhấn tổ hợp mới, ✕ để tắt riêng phím đó.
+
+    app: cửa sổ chính, nơi đăng ký phím với Windows (apply_hotkeys, resume_hotkeys, set_hotkeys_enabled).
+    """
+
+    BG = "#2B2D31"
+    LABELS = {"focus": "Bật/tắt Focus", "pomodoro": "Chạy/dừng Pomodoro"}
+    HINT = "Bấm vào ô rồi nhấn tổ hợp phím mới. Dùng được cả khi app đang ẩn."
+
+    def __init__(self, parent, app, focus_manager: FocusModeManager):
+        super().__init__(
+            parent, bg=self.BG, highlightbackground="#383A40", highlightthickness=1, padx=16, pady=8
+        )
+        self.app, self.focus_manager = app, focus_manager
+        self._capturing: str | None = None  # Việc đang chờ nhấn phím mới
+        self._buttons: dict[str, RoundButton] = {}
+        self._clear_buttons: dict[str, RoundButton] = {}
+
+        row = tk.Frame(self, bg=self.BG)
+        row.pack(fill="x")
+        self._enabled_var = tk.BooleanVar(self, value=focus_manager.hotkeys_enabled)
+        tk.Checkbutton(
+            row, text="⌨ Phím tắt", variable=self._enabled_var, font=("Segoe UI", 10, "bold"), bg=self.BG, fg="#F8FAFC",
+            selectcolor="#1E1F22", activebackground=self.BG, activeforeground="#38BDF8", command=self._on_toggle,
+        ).pack(side="left", padx=(0, 14))
+        for action, label in self.LABELS.items():
+            tk.Label(row, text=label, font=("Segoe UI", 9), bg=self.BG, fg="#949BA4").pack(side="left")
+            button = RoundButton(
+                row, text="", font=("Segoe UI", 9, "bold"), bg="#1E1F22", fg="#F8FAFC", padx=12, pady=4, cursor="hand2",
+                command=lambda a=action: self._begin(a),
+            )
+            button.pack(side="left", padx=(6, 2))
+            button.bind("<KeyPress>", self._on_key)
+            button.bind("<FocusOut>", self._on_focus_out, add="+")
+            clear = RoundButton(
+                row, text="✕", font=("Segoe UI", 8), bg=self.BG, fg="#949BA4", padx=5, pady=4, cursor="hand2",
+                command=lambda a=action: self._apply({a: ""}),
+            )
+            clear.pack(side="left", padx=(0, 14))
+            self._buttons[action], self._clear_buttons[action] = button, clear
+        RoundButton(
+            row, text="↺ Mặc định", font=("Segoe UI", 9, "bold"), bg="#383A40", fg="#F8FAFC", padx=10, pady=4,
+            cursor="hand2", command=lambda: self._apply(DEFAULT_HOTKEYS),
+        ).pack(side="right")
+
+        self._note = tk.Label(self, text=self.HINT, font=("Segoe UI", 9), bg=self.BG, fg="#949BA4", anchor="w")
+        self._note.pack(fill="x", pady=(4, 0))
+        self.bind("<Destroy>", self._on_destroy)
+        self.refresh()
+
+    def refresh(self):
+        manager = self.focus_manager
+        self._enabled_var.set(manager.hotkeys_enabled)
+        for action, button in self._buttons.items():
+            combo = manager.hotkeys[action]
+            taken = action in self.app.hotkeys.failed
+            if action != self._capturing:
+                button.config(
+                    text=combo or "Đang tắt", bg="#1E1F22",
+                    fg="#FCA5A5" if taken else "#F8FAFC" if combo and manager.hotkeys_enabled else "#949BA4",
+                )
+            self._clear_buttons[action].config(state="normal" if combo else "disabled")
+        failed = [manager.hotkeys[action] for action in self.app.hotkeys.failed]
+        if failed:
+            self._show_note(f"{', '.join(failed)} đang bị chương trình khác dùng. Hãy chọn tổ hợp khác.", True)
+        elif not manager.hotkeys_enabled:
+            self._show_note("Phím tắt đang tắt. Đánh dấu ô bên trên để bật lại.")
+        else:
+            self._show_note(self.HINT)
+
+    def _show_note(self, text: str, is_error: bool = False):
+        self._note.config(text=text, fg="#FCA5A5" if is_error else "#949BA4")
+
+    def _on_toggle(self):
+        self._end()
+        self.app.set_hotkeys_enabled(self._enabled_var.get())
+
+    def _begin(self, action: str):
+        if self._capturing == action:  # Bấm lại vào ô đang chờ: thôi không đổi nữa
+            self._end()
+            return
+        self._end()
+        self._capturing = action
+        # Tạm nhả phím tắt cũ, nếu không Windows giữ luôn tổ hợp đó và ô này không nhận được
+        self.app.hotkeys.stop()
+        self._buttons[action].config(text="Nhấn tổ hợp phím…", bg="#2563EB", fg="#FFFFFF")
+        self._buttons[action].focus_set()
+        self._show_note("Đang chờ phím mới. Esc: hủy, Delete: tắt phím này.")
+
+    def _end(self):
+        if self._capturing:
+            self._capturing = None
+            self.app.resume_hotkeys()
+            self.refresh()
+
+    def _on_focus_out(self, event):
+        # Vừa bấm sang ô kia: ô cũ mất chọn sau khi ô mới đã bắt đầu chờ, không được hủy nhầm ô mới
+        if self._capturing and event.widget is self._buttons[self._capturing]:
+            self._end()
+
+    def _on_destroy(self, event):
+        if event.widget is self and self._capturing:
+            self._capturing = None
+            self.app.resume_hotkeys()
+
+    def _on_key(self, event):
+        action = self._capturing
+        if not action:
+            return None
+        modifiers = sum(
+            flag for mask, flag in ((0x4, MOD_CONTROL), (0x20000, MOD_ALT), (0x1, MOD_SHIFT)) if event.state & mask
+        )
+        if event.keysym == "Escape" and not modifiers:
+            self._end()
+        elif event.keysym in ("Delete", "BackSpace") and not modifiers:
+            self._apply({action: ""})
+        elif not event.keysym.startswith(("Control_", "Alt_", "Shift_", "Win_", "Caps_", "Num_Lock")):
+            combo, error = combo_from_key(modifiers, event.keycode)
+            if error:
+                self._show_note(error, True)
+            else:
+                self._apply({action: combo})
+        return "break"
+
+    def _apply(self, changes: dict[str, str]):
+        self._capturing = None
+        error = self.app.apply_hotkeys({**self.focus_manager.hotkeys, **changes})
+        self.refresh()
+        if error:
+            self._show_note(error, True)
+
+
 class FocusModeWindow(tk.Toplevel):
-    def __init__(self, parent_root, focus_manager: FocusModeManager):
+    def __init__(self, parent_root, focus_manager: FocusModeManager, app):
         super().__init__(parent_root)
         self.focus_manager = focus_manager
         self.focus_manager.attach_tk_root(parent_root)
@@ -1466,6 +1619,9 @@ class FocusModeWindow(tk.Toplevel):
 
         self._build_header()
         self._build_pomodoro_bar()
+        self.hotkey_bar = _HotkeyBar(self, app, focus_manager)
+        self.hotkey_bar.pack(fill="x", padx=16, pady=(10, 0))
+        round_corners(self.hotkey_bar)
         self._build_body()
 
         self.focus_manager.add_pomo_listener(self._refresh_pomodoro_ui)
@@ -1473,10 +1629,10 @@ class FocusModeWindow(tk.Toplevel):
 
         self.update_idletasks()
         w = max(960, self.winfo_reqwidth() + 24)
-        h = max(690, self.winfo_reqheight() + 24)
         sw = self.winfo_screenwidth()
         sh = self.winfo_screenheight()
-        self.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
+        h = min(max(690, self.winfo_reqheight() + 24), sh - 90)  # Chừa thanh tiêu đề và thanh tác vụ
+        self.geometry(f"{w}x{h}+{(sw - w) // 2}+{max(0, (sh - h) // 2 - 20)}")
         self.minsize(900, 630)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         dialogs.style_titlebar(self)
