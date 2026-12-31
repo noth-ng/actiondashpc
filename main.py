@@ -88,6 +88,8 @@ except Exception:
 
 ANIM_DURATION = 1.1          # Thời gian hiệu ứng biểu đồ cột & biểu đồ vòng giờ
 DONUT_ANIM_DURATION = 0.65   # Thời gian hiệu ứng biểu đồ tròn "Phân tích sử dụng"
+BAR_SLIDE_DURATION = 0.5     # Thời gian đường chấm trượt sang cột vừa chọn
+BAR_DIM_ALPHA = 0.42         # Độ mờ của các cột không được chọn
 FRAME_INTERVAL_MS = 16       # ~ FPS mượt và tiết kiệm CPU
 
 BROWSER_EXES = {
@@ -764,6 +766,159 @@ def get_item_streak(db, item_key: str) -> tuple[int, int, str]:
 # Biểu đồ vòng giờ (bán kính 0 - 1): vòng lưới trong cùng là 0 phút, giờ dùng nhiều nhất gần chạm viền ngoài
 RADAR_ZERO_R = 0.2
 RADAR_PEAK_R = 0.93
+
+
+class BarChart:
+    """Biểu đồ cột tối giản dùng chung cho tuần này, 7 tuần gần nhất và từng ứng dụng.
+
+    Bên trái là các mốc giờ, nét đứt là mức sử dụng trung bình của những cột có dữ liệu. Số giờ của cột
+    đang chọn nằm phía trên cột cao nhất, có đường chấm nối xuống cột đó. Chọn cột khác thì chỉ đổi vị trí
+    và độ sáng của các phần có sẵn (không dựng lại biểu đồ) nên hiệu ứng trượt rất nhẹ.
+
+    rows: [(khóa, nhãn dưới cột, số giây)]. previous: biểu đồ đang hiện, để trượt tiếp từ vị trí của nó.
+    """
+
+    def __init__(self, ax, t: dict, rows: list, color: str, previous: "BarChart | None" = None):
+        self.ax, self.t, self.rows, self.color = ax, t, rows, color
+        self.moving: list = []       # Các phần chuyển động, theo thứ tự vẽ từ dưới lên
+        self.selected = object()     # Chưa chọn lần nào (None nghĩa là bỏ chọn, mọi cột đều sáng)
+        self.shown = None            # (chiều cao, vị trí trượt) đã vẽ lần gần nhất
+        self.pose = previous.pose if previous else None  # (vị trí đường chấm, độ sáng từng cột)
+        fig = ax.figure
+        fig.patch.set_facecolor(t["card"])
+        ax.set_facecolor(t["card"])
+        for old_text in list(fig.texts):
+            old_text.remove()
+        if not rows:  # Vừa chọn ứng dụng, dữ liệu tuần chưa tải xong
+            ax.axis("off")
+            return
+        bottom, top = (0.17 if any("\n" in r[1] for r in rows) else 0.13), 0.90
+
+        secs = [r[2] for r in rows]
+        peak = max(max(secs), 60)
+        fig_w, fig_h = fig.get_size_inches()
+        axis_pt = fig_h * 72 * (top - bottom)
+        # Chừa chỗ cho chấm tròn và dòng số giờ phía trên cột cao nhất, kể cả khi khung thấp
+        y_max = peak * max(1.28, 1 / max(0.3, 1 - 28 / axis_pt))
+        ax.set_xlim(-0.5, len(rows) - 0.5)
+        ax.set_ylim(0, y_max)
+        # Chia vạch theo số tròn, tối đa 5 vạch
+        steps = (10, 20, 30, 60, 120, 180, 300, 600, 1200, 2400)
+        step = next((m * 60 for m in steps if peak / (m * 60) <= 5), 2400 * 60)
+        ticks = range(0, int(peak * 1.1) + 1, step)
+        ax.set_yticks(ticks)
+        ax.set_yticklabels([format_axis_time(v) for v in ticks])
+        ax.tick_params(axis="y", colors=t["sub_fg"], labelsize=8, length=0, pad=4)
+        # Lề trái vừa đủ cho mốc giờ dài nhất (vd. "1g40"), nếu không sẽ bị cắt mất số đầu
+        renderer, fig_px = fig.canvas.get_renderer(), fig_w * fig.dpi
+        label_px = max(lbl.get_window_extent(renderer).width for lbl in ax.get_yticklabels())
+        left = max(0.12, (label_px + 6 * fig.dpi / 72) / fig_px)
+        fig.subplots_adjust(left=left, right=0.98, bottom=bottom, top=top)
+        ax.set_xticks(range(len(rows)))
+        ax.set_xticklabels([r[1] for r in rows])
+        ax.tick_params(axis="x", colors=t["sub_fg"], labelsize=7.5, length=3, pad=4)
+        for side in ("top", "right", "left"):
+            ax.spines[side].set_visible(False)
+        ax.spines["bottom"].set_color(t["border"])
+
+        used = [s for s in secs if s > 0]
+        if len(used) > 1:
+            average = sum(used) / len(used)
+            ax.axhline(average, color=t["fg"], linewidth=1.0, alpha=0.6, dashes=(6, 5), zorder=1)
+            fig.text(
+                0.98, 0.98, f"- - -  Trung bình: {format_vn_natural(int(average))}",
+                ha="right", va="top", color=t["sub_fg"], fontsize=8,
+            )
+
+        # Quy đổi điểm ảnh sang đơn vị trục để góc cột bo tròn đều dù trục ngang và dọc khác tỷ lệ
+        x_per_pt = len(rows) / (fig_w * 72 * (0.98 - left))
+        y_per_pt = y_max / axis_pt
+        self.axis_px = fig_px * (0.98 - left)
+        self.bar_w = 9.0 * x_per_pt
+        self.aspect = y_per_pt / x_per_pt
+        self.min_height = peak * 0.04  # Có dùng dù chỉ 1 phút vẫn thấy một vạch nhỏ; không dùng thì để trống
+        self.bars = [
+            (x, ax.add_patch(FancyBboxPatch(
+                (x - self.bar_w / 2, 0), self.bar_w, self.min_height, boxstyle=self._bar_shape(self.min_height),
+                mutation_aspect=self.aspect, facecolor=color, linewidth=0, zorder=2,
+            )), sec)
+            for x, (_key, _label, sec) in enumerate(rows) if sec > 0
+        ]
+        dot_y = peak + 5 * y_per_pt
+        # Đường chấm nằm dưới các cột nên chỉ thấy phần từ chấm tròn xuống đỉnh cột đang chọn
+        self.pointer, = ax.plot(
+            [0, 0], [0, dot_y], color=color, linewidth=1.6, linestyle=(0, (1.2, 1.8)), dash_capstyle="butt",
+            marker="o", markersize=5, markeredgewidth=0, markevery=[1], zorder=1.5, snap=False,
+        )
+        self.label = ax.text(
+            0, dot_y + 4.5 * y_per_pt, "", ha="center", va="bottom", color=color, fontsize=10.5, fontweight="bold", zorder=3,
+        )
+
+    def _bar_shape(self, height: float) -> str:
+        return f"round,pad=0,rounding_size={min(self.bar_w / 2, height / self.aspect / 2)}"
+
+    def select(self, selected):
+        """Chọn cột có khóa này (None: không chọn cột nào); vị trí mới được áp dụng dần trong update()."""
+        if selected == self.selected:
+            return
+        self.selected, self.shown = selected, None
+        self.origin, self.started = self.pose, time.perf_counter()
+        if not self.rows:
+            return
+        for tick_lbl, row in zip(self.ax.get_xticklabels(), self.rows):
+            chosen = row[0] == selected
+            tick_lbl.set_color(self.t["fg" if chosen else "sub_fg"])
+            tick_lbl.set_fontweight("bold" if chosen else "normal")
+        # Ngày không dùng máy thì không có cột, cũng không hiện đường chấm
+        self.target_x, self.target_sec = next(((x, sec) for x, _bar, sec in self.bars if self.rows[x][0] == selected), (None, 0))
+        self.target_lit = [1.0 if selected is None or row[0] == selected else 0.0 for row in self.rows]
+        pointed = []
+        self.pointer.set_visible(self.target_x is not None)
+        self.label.set_visible(self.target_x is not None)  # Trước khi đo: nhãn đang ẩn luôn có bề rộng 0
+        if self.target_x is not None:
+            self.label.set_text(format_vn_natural(self.target_sec))
+            width_px = self.label.get_window_extent(self.ax.figure.canvas.get_renderer()).width
+            self.half_label = width_px / self.axis_px * len(self.rows) / 2
+            pointed = [self.pointer, self.label]
+        # Danh sách mới -> ảnh nền được lưu lại một lần với nhãn ngày vừa in đậm
+        self.moving = [*pointed[:1], *(bar for _x, bar, _sec in self.bars), self.ax.spines["bottom"], *pointed[1:]]
+
+    def update(self, grow: float, animated: bool) -> bool:
+        """Đặt chiều cao cột (0 - 1) và vị trí đang trượt tới; trả về False nếu không có gì đổi để khỏi vẽ lại."""
+        slide = 1.0
+        if animated and self.origin:
+            slide = 1.0 - (1.0 - min(1.0, (time.perf_counter() - self.started) / BAR_SLIDE_DURATION)) ** 3
+        if self.shown == (grow, slide):
+            return False
+        grown = self.shown is None or self.shown[0] != grow
+        self.shown = (grow, slide)
+        if not self.rows:
+            return True
+        old_x, old_lit = self.origin or (None, self.target_lit)
+        if len(old_lit) != len(self.rows):
+            old_lit = self.target_lit
+        lit = [old + (new - old) * slide for old, new in zip(old_lit, self.target_lit)]
+        for x, bar, sec in self.bars:
+            bar.set_alpha(BAR_DIM_ALPHA + (1.0 - BAR_DIM_ALPHA) * lit[x])
+            if grown:
+                height = max(sec * grow, self.min_height)
+                bar.set_boxstyle(self._bar_shape(height))
+                bar.set_height(height)
+        x = self.target_x
+        if x is not None:
+            if old_x is not None:
+                x = old_x + (x - old_x) * slide
+            self.pointer.set_xdata([x, x])
+            # Dòng số giờ không tràn ra ngoài khung khi chọn cột đầu hoặc cuối
+            self.label.set_x(min(max(x, self.half_label - 0.5), len(self.rows) - 0.5 - self.half_label))
+            if grown:
+                self.label.set_text(format_vn_natural(int(round(self.target_sec * grow))))
+        self.pose = (x, lit)
+        return True
+
+    @property
+    def settled(self) -> bool:
+        return self.shown == (1.0, 1.0)
 
 
 class ActionDashApp:
@@ -2921,9 +3076,9 @@ class ActionDashApp:
                 label = f"{int(day[8:10])}\n" + (f"thg {month}" if month != last_month else "")
                 last_month = month
                 week_bars.append((off, label, sec))
-            self._draw_weekly_bar_chart(t, week_bars, week_t, selected=None if unselected else self.week_offset)
+            self._draw_weekly_bar_chart(t, week_bars, week_t, None if unselected else self.week_offset, eased_t < 1.0)
         else:
-            self._draw_weekly_bar_chart(t, weekly_rows, week_t, selected=None if unselected else self.selected_date)
+            self._draw_weekly_bar_chart(t, weekly_rows, week_t, None if unselected else self.selected_date, eased_t < 1.0)
 
         # 3. Biểu đồ giữa
         self._render_mid_chart(raw_t=raw_t, eased_t=eased_t)
@@ -3076,106 +3231,6 @@ class ActionDashApp:
             peak_sec = h_map[peak_hour]
             self._draw_hourly_radar_chart(t, h_map, peak_hour, peak_sec, raw_t)
 
-    def _draw_clean_bars(self, fig, ax, t: dict, rows: list, selected, color: str):
-        """Biểu đồ cột tối giản: cột bo tròn, chỉ cột đang chọn hiện số giờ.
-
-        Bên trái là các mốc giờ, nét đứt là mức sử dụng trung bình của những cột có dữ liệu.
-
-        rows: [(khóa, nhãn dưới cột, số giây)]. selected=None: không chọn cột nào, mọi cột đều sáng.
-        Trả về (hàm grow(tiến độ 0 - 1) để đặt chiều cao cột, các phần chuyển động) nên hiệu ứng không
-        phải dựng lại cả biểu đồ.
-        """
-        fig.patch.set_facecolor(t["card"])
-        ax.set_facecolor(t["card"])
-        for old_text in list(fig.texts):
-            old_text.remove()
-        if not rows:  # Vừa chọn ứng dụng, dữ liệu tuần chưa tải xong
-            ax.axis("off")
-            return (lambda _progress: None), []
-        bottom, top = (0.17 if any("\n" in r[1] for r in rows) else 0.13), 0.90
-
-        secs = [r[2] for r in rows]
-        peak = max(max(secs, default=0), 60)
-        y_max = peak * 1.28  # Chừa chỗ cho dòng số giờ phía trên cột cao nhất
-        ax.set_xlim(-0.5, len(rows) - 0.5)
-        ax.set_ylim(0, y_max)
-        # Chia vạch theo số tròn, tối đa 5 vạch
-        steps = (10, 20, 30, 60, 120, 180, 300, 600, 1200, 2400)
-        step = next((m * 60 for m in steps if peak / (m * 60) <= 5), 2400 * 60)
-        ticks = range(0, int(peak * 1.1) + 1, step)
-        ax.set_yticks(ticks)
-        ax.set_yticklabels([format_axis_time(v) for v in ticks])
-        ax.tick_params(axis="y", colors=t["sub_fg"], labelsize=8, length=0, pad=4)
-        # Lề trái vừa đủ cho mốc giờ dài nhất (vd. "1g40"), nếu không sẽ bị cắt mất số đầu
-        renderer, fig_px = fig.canvas.get_renderer(), fig.get_size_inches()[0] * fig.dpi
-        label_px = max(lbl.get_window_extent(renderer).width for lbl in ax.get_yticklabels())
-        left = max(0.12, (label_px + 6 * fig.dpi / 72) / fig_px)
-        fig.subplots_adjust(left=left, right=0.98, bottom=bottom, top=top)
-        ax.set_xticks(range(len(rows)))
-        ax.set_xticklabels([r[1] for r in rows])
-        ax.tick_params(axis="x", colors=t["sub_fg"], labelsize=7.5, length=3, pad=4)
-        for side in ("top", "right", "left"):
-            ax.spines[side].set_visible(False)
-        ax.spines["bottom"].set_color(t["border"])
-
-        used = [s for s in secs if s > 0]
-        if len(used) > 1:
-            average = sum(used) / len(used)
-            ax.axhline(average, color=t["fg"], linewidth=1.0, alpha=0.6, dashes=(6, 5), zorder=1)
-            fig.text(
-                0.98, 0.98, f"- - -  Trung bình: {format_vn_natural(int(average))}",
-                ha="right", va="top", color=t["sub_fg"], fontsize=8,
-            )
-
-        # Quy đổi điểm ảnh sang đơn vị trục để góc cột bo tròn đều dù trục ngang và dọc khác tỷ lệ
-        fig_w, fig_h = fig.get_size_inches()
-        x_per_pt = len(rows) / (fig_w * 72 * (0.98 - left))
-        y_per_pt = y_max / (fig_h * 72 * (top - bottom))
-        bar_w = 9.0 * x_per_pt
-        aspect = y_per_pt / x_per_pt
-        min_height = peak * 0.04  # Có dùng dù chỉ 1 phút vẫn thấy một vạch nhỏ; không dùng thì để trống
-        def bar_shape(height):
-            return f"round,pad=0,rounding_size={min(bar_w / 2, height / aspect / 2)}"
-
-        bars, label, label_sec, label_top = [], None, 0, 0
-        for x, (key, _label, sec) in enumerate(rows):
-            if sec <= 0:
-                continue
-            is_selected = key == selected
-            bar = ax.add_patch(FancyBboxPatch(
-                (x - bar_w / 2, 0), bar_w, min_height, boxstyle=bar_shape(min_height), mutation_aspect=aspect,
-                facecolor=color, linewidth=0, alpha=1.0 if is_selected or selected is None else 0.42, zorder=2,
-            ))
-            bars.append((bar, sec))
-            if is_selected:
-                # Giữ dòng số giờ trong khung và nằm trên mọi cột mà nó đi ngang qua
-                label = ax.text(
-                    0, 0, format_vn_natural(sec), ha="center", va="bottom",
-                    color=color, fontsize=10.5, fontweight="bold", zorder=3,
-                    bbox={"facecolor": t["card"], "edgecolor": "none", "pad": 1.5},
-                )
-                axis_px = fig.get_size_inches()[0] * fig.dpi * (0.98 - left)
-                half = label.get_window_extent(fig.canvas.get_renderer()).width / axis_px * len(rows) / 2
-                center = min(max(x, half - 0.5), len(rows) - 0.5 - half)
-                label.set_x(center)
-                label_sec = sec
-                label_top = max([r[2] for i, r in enumerate(rows) if abs(i - center) < half + 0.25] + [sec])
-        for tick_lbl, row in zip(ax.get_xticklabels(), rows):
-            if row[0] == selected:
-                tick_lbl.set_color(t["fg"])
-                tick_lbl.set_fontweight("bold")
-
-        def grow(progress: float):
-            for bar, sec in bars:
-                height = max(sec * progress, min_height)
-                bar.set_boxstyle(bar_shape(height))
-                bar.set_height(height)
-            if label is not None:
-                label.set_y(max(label_top * progress, min_height) + y_max * 0.035)
-                label.set_text(format_vn_natural(int(round(label_sec * progress))))
-
-        return grow, [*(bar for bar, _ in bars), ax.spines["bottom"], *([label] if label is not None else [])]
-
     def _progress_for(self, part: str, content, eased_t: float, run_id: float) -> float:
         """Tiến độ hiệu ứng (0 - 1) của một phần: chỉ chạy khi nội dung phần đó đổi (vd. sang tuần khác).
 
@@ -3186,19 +3241,27 @@ class ActionDashApp:
             self._part_runs[part] = (content, run_id)
         return eased_t if self._part_runs[part][1] == run_id else 1.0
 
-    def _draw_weekly_bar_chart(self, t: dict, rows: list, eased_t: float, selected):
-        content = (tuple(map(tuple, rows)), selected, self.theme_name, tuple(self.fig_week.get_size_inches()))
-        shown = self._week_chart_state
-        if shown and shown[0] == content:
-            if shown[1] == eased_t:
-                return
-            grow, moving = shown[2]
-        else:
+    def _draw_bars(self, canvas, state, new_axes, t: dict, rows: list, selected, color: str, grow: float, animated: bool):
+        """Vẽ biểu đồ cột lên canvas, dùng lại biểu đồ đang có nếu số liệu không đổi. Trả về trạng thái để lưu."""
+        content = ("bars", tuple(map(tuple, rows)), color, self.theme_name, tuple(canvas.figure.get_size_inches()))
+        chart = state[2] if state and state[0][0] == "bars" else None
+        if chart is None or state[0] != content:
+            chart = BarChart(new_axes(), t, rows, color, previous=chart)
+        chart.select(selected)
+        if chart.update(grow, animated):
+            # Khi đứng yên, ảnh nền đã lưu cộng với các phần chuyển động là đủ, không cần vẽ lại cả biểu đồ
+            saved = self._chart_backgrounds.get(canvas)
+            self._show_chart(canvas, chart.moving, done=chart.settled and (saved is None or saved[0] is not chart.moving))
+        return content, None, chart
+
+    def _draw_weekly_bar_chart(self, t: dict, rows: list, grow: float, selected, animated: bool):
+        def new_axes():
             self.ax_week.clear()
-            grow, moving = self._draw_clean_bars(self.fig_week, self.ax_week, t, rows, selected, t["accent"])
-        grow(eased_t)
-        self._week_chart_state = (content, eased_t, (grow, moving))
-        self._show_chart(self.canvas_week, moving, done=eased_t >= 1.0)
+            return self.ax_week
+
+        self._week_chart_state = self._draw_bars(
+            self.canvas_week, self._week_chart_state, new_axes, t, rows, selected, t["accent"], grow, animated
+        )
 
     def _draw_hourly_radar_chart(self, t: dict, hourly_map: dict, peak_hour: int, peak_sec: int, raw_t: float):
         """Vòng tròn 24 giờ: vòng lưới trong cùng là mức 0, càng dùng nhiều đường càng nhô ra ngoài."""
@@ -3339,8 +3402,8 @@ class ActionDashApp:
         snap = self.snapshot
         day_rows = snap["app_week_rows"] if self.selected_app_exe else snap["period_rows"]
         first, last = self._period_bounds()
-        # Chỉ chạy hiệu ứng khi đổi ứng dụng hoặc đổi tuần, không chạy lại khi bấm sang ngày khác
-        run_id = max(self._anim_start_time, self._mid_anim_start_time)
+        # Cột chỉ mọc lại khi đổi ứng dụng hoặc đổi tuần; bấm sang ngày khác thì chỉ đường chấm trượt đi
+        run_id, animated = max(self._anim_start_time, self._mid_anim_start_time), eased_t < 1.0
         eased_t = self._progress_for("app_week", (self.selected_app_exe, first, last), eased_t, run_id)
         total_sec = sum(r[2] for r in day_rows)
         bar_col = self._mid_bar_color(t)
@@ -3352,20 +3415,16 @@ class ActionDashApp:
 
         bar_rows = sum_by_weekday(day_rows)
         selected = None if snap["unselected"] else self.selected_date
-        content = ("bars", tuple(map(tuple, bar_rows)), selected, bar_col, self.theme_name, tuple(self.fig_mid.get_size_inches()))
-        shown = self._mid_chart_state
-        if shown and shown[0] == content:
-            if shown[1] == eased_t:
-                return
-            grow, moving = shown[2]
-        else:
+
+        def new_axes():
             self._radar_parts = None
             self.fig_mid.clear()
             self.ax_mid = self.fig_mid.add_subplot(111)
-            grow, moving = self._draw_clean_bars(self.fig_mid, self.ax_mid, t, bar_rows, selected, bar_col)
-        grow(eased_t)
-        self._mid_chart_state = (content, eased_t, (grow, moving))
-        self._show_chart(self.canvas_mid, moving, done=eased_t >= 1.0)
+            return self.ax_mid
+
+        self._mid_chart_state = self._draw_bars(
+            self.canvas_mid, self._mid_chart_state, new_axes, t, bar_rows, selected, bar_col, eased_t, animated
+        )
 
     def _draw_app_donut_chart(
         self,
